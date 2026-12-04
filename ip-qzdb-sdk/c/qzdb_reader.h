@@ -116,10 +116,14 @@ typedef struct {
      * 因此可直读基址、免去 safe_read_* 的每次全量边界检查。 */
     const uint8_t* v4_nodes_base;
     const uint8_t* v6_nodes_base;
-    /* IPv4 8-bit 步长二级查找表（加载期构建，~209KB@demo，可将 IPv4 查找加速 ~4x） */
+    /* IPv4 8-bit 步长二级查找表（加载期构建，~209KB@demo，可将 IPv4 查找加速 ~4x）。
+     * 默认 auto 模式按 QZDB_V4_L2_MAX_BLOCKS 收紧预算（默认 3072 块 ≈ 3 MB），
+     * 避免全球大库膨胀 32 MB 挤占 L3、反而降低离散流量命中率。
+     * v4_l2_mode: 0=auto（默认预算）, 1=force on（硬上界 64 MB）, 2=off。 */
     uint32_t* v4_l1;
     uint32_t* v4_l2;
     uint32_t  v4_l2_blocks;
+    int       v4_l2_mode;
     uint64_t off_ip_row;
     uint64_t off_geo_entries;
     uint64_t off_pools;
@@ -260,6 +264,15 @@ int  qzdb_verify_crc(qzdb_reader_t* ctx);
 /* Pre-fault the mmap'd data so the first queries don't take page faults.
  * Safe to call any time after a successful init. */
 void qzdb_warmup(qzdb_reader_t* ctx);
+
+/* IPv4 L2 表显式开关（必须在没有并发查询时调用；reload 会保留该设置）：
+ *   mode 0 = auto：按 QZDB_V4_L2_MAX_BLOCKS（默认 3072 块 ≈ 3 MB）预算构建；
+ *   mode 1 = force on：忽略默认预算，硬上界仍为 64 MB，OOM/超限回退逐位走查；
+ *   mode 2 = off：释放并禁用 L2，纯 1-bit Trie（大库离散流量通常更快）。
+ * 返回 QZDB_OK 或 QZDB_ERR_INVALID_PARAM。 */
+int  qzdb_set_v4_l2(qzdb_reader_t* ctx, int mode);
+/* 当前 L2 表占用字节数（l1 256 KB + l2 blocks*1 KB）；禁用/回退时为 0。 */
+size_t qzdb_get_v4_l2_bytes(const qzdb_reader_t* ctx);
 
 /* Nestable read-guard for callers holding borrowed pointers across multiple
  * queries (e.g. qzdb_find / qzdb_find_fields_fast / metadata getters) while

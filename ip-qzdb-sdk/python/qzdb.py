@@ -791,61 +791,23 @@ def _on_snapshot_find_bytes(fn):
 def _on_snapshot(fn):
     """把公开查询入口**整条调用链**派发到当前快照对象上执行，并固定活跃读者计数
     以防 3.13t/3.14t/3.15 下并发 close() 触发 BufferError。"""
-    nargs = fn.__code__.co_argcount  # 含 self
-    if nargs == 2:                   # self + 1（find / find_uint / lookup_cidr / ...）
-        @functools.wraps(fn)
-        def wrapper(self, a):
-            snap = self._snap
-            target = snap if snap is not None else self
-            lock = target._pin_lock
-            with lock:
-                if target._closed:
-                    return fn(target, a)
-                target._active_readers += 1
-            try:
-                return fn(target, a)
-            finally:
-                with lock:
-                    target._active_readers -= 1
-                    should_release = target._pending_close and target._active_readers == 0
-                if should_release:
-                    QzdbReader._release(target)
-    elif nargs == 3:                 # self + 2（find_fields 的 field_names 带默认值）
-        @functools.wraps(fn)
-        def wrapper(self, a, b=None):
-            snap = self._snap
-            target = snap if snap is not None else self
-            lock = target._pin_lock
-            with lock:
-                if target._closed:
-                    return fn(target, a, b)
-                target._active_readers += 1
-            try:
-                return fn(target, a, b)
-            finally:
-                with lock:
-                    target._active_readers -= 1
-                    should_release = target._pending_close and target._active_readers == 0
-                if should_release:
-                    QzdbReader._release(target)
-    else:                            # 兜底：将来新增更宽签名的入口
-        @functools.wraps(fn)
-        def wrapper(self, *args, **kwargs):
-            snap = self._snap
-            target = snap if snap is not None else self
-            lock = target._pin_lock
-            with lock:
-                if target._closed:
-                    return fn(target, *args, **kwargs)
-                target._active_readers += 1
-            try:
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        snap = self._snap
+        target = snap if snap is not None else self
+        lock = target._pin_lock
+        with lock:
+            if target._closed:
                 return fn(target, *args, **kwargs)
-            finally:
-                with lock:
-                    target._active_readers -= 1
-                    should_release = target._pending_close and target._active_readers == 0
-                if should_release:
-                    QzdbReader._release(target)
+            target._active_readers += 1
+        try:
+            return fn(target, *args, **kwargs)
+        finally:
+            with lock:
+                target._active_readers -= 1
+                should_release = target._pending_close and target._active_readers == 0
+            if should_release:
+                QzdbReader._release(target)
     return wrapper
 
 
@@ -1519,17 +1481,25 @@ class QzdbReader:
             sp = self._off_group_schema
             gs_group_count = self.safe_read_u16(sp)
             sp += 2
+            if gs_group_count < actual_groups:
+                raise QzdbError(
+                    f'GROUP_SCHEMA covers {gs_group_count} groups, metadata declares {actual_groups}',
+                    QzdbError.CORRUPTED,
+                )
             for gi in range(min(gs_group_count, actual_groups)):
                 if 16 > dlen - sp:
-                    break
+                    raise QzdbError('GROUP_SCHEMA is truncated', QzdbError.CORRUPTED)
                 self._group_ids[gi] = self.safe_read_u16(sp)
                 sp += 2
                 fld_count = self.safe_read_u16(sp)
                 sp += 6  # fldCount(2) + skip entryCount(4)
                 stride = self.safe_read_u32(sp)
                 sp += 8  # stride(4) + skip flags(4)
-                if fld_count * 12 > dlen - sp:
-                    break
+                if fld_count < 1 or fld_count * 12 > dlen - sp:
+                    raise QzdbError(
+                        f'Invalid GROUP_SCHEMA field count for group {gi}: {fld_count}',
+                        QzdbError.CORRUPTED,
+                    )
                 schema_fld_counts[gi] = fld_count
                 if stride < 1 or stride > 4096:
                     raise QzdbError(f'Invalid GROUP_SCHEMA stride for group {gi}: {stride}', QzdbError.CORRUPTED)
@@ -1564,12 +1534,16 @@ class QzdbReader:
 
         # INVARIANT: len(widths/offsets/native/native_type[g]) == group_field_counts[g].
         for g in range(actual_groups):
+            if self._off_group_schema > 0 and schema_fld_counts[g] is None:
+                raise QzdbError(
+                    f'GROUP_SCHEMA is missing group {g}',
+                    QzdbError.CORRUPTED,
+                )
             if schema_fld_counts[g] is not None and schema_fld_counts[g] != self._group_field_counts[g]:
-                self._group_strides[g] = 0
-                self._group_field_widths[g] = None
-                self._group_field_offsets[g] = None
-                self._group_field_native[g] = None
-                self._group_field_native_type[g] = None
+                raise QzdbError(
+                    f'GROUP_SCHEMA group {g} fieldCount {schema_fld_counts[g]} != metadata fieldCount {self._group_field_counts[g]}',
+                    QzdbError.CORRUPTED,
+                )
             fc = self._group_field_counts[g]
             if self._group_strides[g] == 0:
                 self._group_strides[g] = fc * self._pool_idx_size
@@ -1814,14 +1788,21 @@ class QzdbReader:
                         continue
 
                     if pool_cursor + 4 > pool_end:
-                        group_pool_list.append([])
-                        continue
+                        raise QzdbError(
+                            f'String pool {g}/{f} header exceeds POOLS section',
+                            QzdbError.CORRUPTED,
+                        )
                     count = self.safe_read_u32(pool_cursor)
                     pool_cursor += 4
                     if self._off_row_schema > 0:
                         pool_cursor += 4
                     # Security guard: unbounded count would OOM on count+1 offsets.
-                    if count == 0 or count > MAX_POOL_COUNT:
+                    if count > MAX_POOL_COUNT:
+                        raise QzdbError(
+                            f'String pool {g}/{f} count {count} exceeds limit',
+                            QzdbError.CORRUPTED,
+                        )
+                    if count == 0:
                         group_pool_list.append([])
                         continue
 
@@ -1830,8 +1811,10 @@ class QzdbReader:
                     # boundary that stops a forged pool header from walking the
                     # cursor past EOF.
                     if pool_cursor > pool_end or (count + 1) * 4 > pool_end - pool_cursor:
-                        group_pool_list.append([])
-                        continue
+                        raise QzdbError(
+                            f'String pool {g}/{f} offset table exceeds POOLS section',
+                            QzdbError.CORRUPTED,
+                        )
 
                     # Read string offsets (batch unpack for performance)
                     fmt = f'<{count + 1}I'
@@ -1852,8 +1835,10 @@ class QzdbReader:
                     # caps total decoded bytes at `tail`.
                     tail = offsets[count]
                     if tail > avail:
-                        group_pool_list.append([])
-                        continue
+                        raise QzdbError(
+                            f'String pool {g}/{f} tail {tail} exceeds available {avail}',
+                            QzdbError.CORRUPTED,
+                        )
                     g_names = self._group_field_names[g] if g < len(self._group_field_names) else None
                     is_usage = bool(g_names and f < len(g_names) and _norm_key(g_names[f]) == 'usagetype')
                     strings = [''] * count
@@ -1862,7 +1847,11 @@ class QzdbReader:
                         start = offsets[s]
                         end = offsets[s + 1]
                         if start < prev_end or end < start or end > tail:
-                            continue
+                            raise QzdbError(
+                                f'String pool {g}/{f} invalid offsets[{s}]=[{start}, {end}] '
+                                f'(prev={prev_end}, tail={tail})',
+                                QzdbError.CORRUPTED,
+                            )
                         prev_end = end
                         if end > start:
                             val = d[str_base + start:str_base + end].decode(
@@ -2310,11 +2299,14 @@ class QzdbReader:
             resolved_names.append(self._field_names[i] if i < len(self._field_names) else f'field_{i}')
         return values, resolved_names
 
-    def _find_fields_unlocked(self, ip_str, field_names=None):
+    def _find_row_and_info(self, ip_str):
+        """解析 → rowId → GeoInfo，返回 ``(row_id, geo_info)``。
+
+        供批量「连续同 rowId 复用」使用：rowId 相同即可跳过 Trie 之后的
+        IPRow 读取、选维与解码缓存探查。非法 IP 与 ``find`` 一样抛 ``QzdbError``。
+        """
         if self._closed:
-            return None
-        if field_names is None:
-            return self._find_unlocked(ip_str)
+            return 0, None
         if not ip_str:
             raise QzdbError(f'invalid IP address: {ip_str!r}', QzdbError.INVALID_PARAM)
         parsed = _fast_parse_ip(ip_str)
@@ -2323,20 +2315,48 @@ class QzdbReader:
         v4, v6 = parsed
         if v4 is not None:
             if not self._has_v4:
-                return None
+                return 0, None
             row_id = self._trie_walk_v4(v4)
         else:
             if not self._has_v6:
-                return None
+                return 0, None
             row_id = self._trie_walk_v6_bytes(v6)
         if row_id == 0:
-            return None
+            return 0, None
+        row_id &= SENTINEL_MASK_31
+        return row_id, self._resolve_row_id(row_id, self._group_index)
+
+    def _find_fields_unlocked(self, ip_str, field_names=None):
+        return self._find_fields_row_and_info(ip_str, field_names)[1]
+
+    def _find_fields_row_and_info(self, ip_str, field_names=None):
+        """字段投影查询，返回 ``(row_id, geo_info)``（批量同 rowId 复用入口）。"""
+        if self._closed:
+            return 0, None
+        if field_names is None:
+            return self._find_row_and_info(ip_str)
+        if not ip_str:
+            raise QzdbError(f'invalid IP address: {ip_str!r}', QzdbError.INVALID_PARAM)
+        parsed = _fast_parse_ip(ip_str)
+        if parsed is None:
+            raise QzdbError(f'invalid IP address: {ip_str!r}', QzdbError.INVALID_PARAM)
+        v4, v6 = parsed
+        if v4 is not None:
+            if not self._has_v4:
+                return 0, None
+            row_id = self._trie_walk_v4(v4)
+        else:
+            if not self._has_v6:
+                return 0, None
+            row_id = self._trie_walk_v6_bytes(v6)
+        if row_id == 0:
+            return 0, None
         row_id &= SENTINEL_MASK_31
 
         gi = self._group_index
         entry_id = self._resolve_entry_id(row_id, gi)
         if entry_id is None or entry_id >= self._group_entry_counts[gi]:
-            return None
+            return row_id, None
 
         norm_idx = self._norm_idx
         n = len(field_names)
@@ -2350,8 +2370,8 @@ class QzdbReader:
         values, _ = self._resolve_geo_fields(entry_id, gi, field_indices)
         float_indices = {i for i, source_index in enumerate(field_indices)
                          if source_index in self._float_field_indices}
-        return GeoInfo(values=values, field_names=list(field_names),
-                       float_indices=float_indices)
+        return row_id, GeoInfo(values=values, field_names=list(field_names),
+                               float_indices=float_indices)
 
     @_on_snapshot
     def find_fields(self, ip_str, field_names=None):
@@ -2367,6 +2387,29 @@ class QzdbReader:
         is not found.
         """
         return self._find_fields_unlocked(ip_str, field_names)
+
+    def field_index(self, field_name):
+        """字段名 → 文件内下标（归一化匹配）；未知字段返回 ``-1``。"""
+        if not isinstance(field_name, str) or not field_name:
+            return -1
+        idx = self._norm_idx.get(_norm_key(field_name))
+        return -1 if idx is None else idx
+
+    @_on_snapshot
+    def find_field(self, ip_str, field_name):
+        """单字段直出：只返回指定字段，不构造字段投影列表。
+
+        命中解码缓存时直接返回缓存 ``GeoInfo`` 内的字符串引用（零额外分配）；
+        未知字段 / 未命中返回 ``None``；非法 IP 与 ``find`` 一致抛 ``QzdbError``。
+        原生数值字段返回的是已格式化字符串（与 ``find().get()`` 一致）。
+        """
+        gi = self._find_unlocked(ip_str)
+        if gi is None:
+            return None
+        idx = self.field_index(field_name)
+        if idx < 0 or idx >= len(gi._values):
+            return None
+        return gi._values[idx]
 
     # ── lookup row id / ids ──────────────────────────────────────────
 
@@ -2722,13 +2765,21 @@ class QzdbReader:
         try:
             results = []
             append = results.append
-            find_u = target._find_unlocked
+            find_row = target._find_row_and_info
+            last_row = -1
+            last_gi = None
             for ip in ips:
                 try:
-                    gi = find_u(ip)
+                    row_id, gi = find_row(ip)
                 except QzdbError as e:
+                    last_row, last_gi = -1, None
                     append(BatchResult(ip, None, e))
                     continue
+                # 连续同 rowId（同一 /24 的相邻 IP）直接复用上一条 GeoInfo。
+                if row_id != 0 and row_id == last_row:
+                    gi = last_gi
+                else:
+                    last_row, last_gi = row_id, gi
                 append(BatchResult(ip, gi, None))
             return results
         finally:
@@ -2759,13 +2810,20 @@ class QzdbReader:
         try:
             results = []
             append = results.append
-            find_fu = target._find_fields_unlocked
+            find_row = target._find_fields_row_and_info
+            last_row = -1
+            last_gi = None
             for ip in ips:
                 try:
-                    gi = find_fu(ip, fields)
+                    row_id, gi = find_row(ip, fields)
                 except QzdbError as e:
+                    last_row, last_gi = -1, None
                     append(BatchResult(ip, None, e))
                     continue
+                if row_id != 0 and row_id == last_row:
+                    gi = last_gi
+                else:
+                    last_row, last_gi = row_id, gi
                 append(BatchResult(ip, gi, None))
             return results
         finally:

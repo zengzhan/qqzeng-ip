@@ -740,6 +740,9 @@ public sealed class QzdbReader : IDisposable
             if (_offGroupSchema <= 0 || _offGroupSchema + 2 > _dataLen) return;
             int sp = (int)_offGroupSchema;
             int gsGroupCount = BinaryPrimitives.ReadUInt16LittleEndian(span[sp..]);
+            if (gsGroupCount < groups)
+                throw new QzdbException(ErrorCode.Corrupted,
+                    $"Group schema covers {gsGroupCount} groups, metadata declares {groups}");
             int maxGsGroups = Math.Min(gsGroupCount, groups);
             sp += 2;
             for (int gi = 0; gi < maxGsGroups; gi++)
@@ -1370,6 +1373,141 @@ public sealed class QzdbReader : IDisposable
         return "";
     }
 
+    #region Single-field fast path
+
+    /// <summary>Resolves a field name to its file-order index without allocating (normalization done in-place). Returns -1 when unknown.</summary>
+    public int FieldIndex(string field)
+    {
+        var snap = RequireSnapshot();
+        return FieldIndexCore(snap, field);
+    }
+
+    private static int FieldIndexCore(Snapshot snap, string? field)
+    {
+        if (string.IsNullOrEmpty(field)) return -1;
+        bool alreadyNormalized = true;
+        for (int i = 0; i < field!.Length; i++)
+        {
+            char c = field[i];
+            if (c == '_' || c == '-' || (c >= 'A' && c <= 'Z')) { alreadyNormalized = false; break; }
+        }
+        if (alreadyNormalized)
+            return snap._normMap.TryGetValue(field, out int idx) ? idx : -1;
+
+        var names = snap._fieldNames;
+        for (int i = 0; i < names.Length; i++)
+        {
+            if (NormalizedEquals(field, names[i])) return i;
+        }
+        return -1;
+    }
+
+    /// <summary>Zero-allocation normalized comparison (lowercase ASCII, '_'/'-' ignored).</summary>
+    private static bool NormalizedEquals(string key, string? target)
+    {
+        if (target == null) return false;
+        int j = 0;
+        for (int i = 0; i < key.Length; i++)
+        {
+            char c = key[i];
+            if (c == '_' || c == '-') continue;
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            while (j < target.Length && (target[j] == '_' || target[j] == '-')) j++;
+            if (j >= target.Length) return false;
+            char t = target[j];
+            if (t >= 'A' && t <= 'Z') t = (char)(t + 32);
+            if (c != t) return false;
+            j++;
+        }
+        while (j < target.Length && (target[j] == '_' || target[j] == '-')) j++;
+        return j == target.Length;
+    }
+
+    /// <summary>
+    /// 单字段零分配查询：只读目标 GeoEntry 字段并直接返回池内 string 引用，
+    /// 不构造 GeoInfo、不写解码缓存。未知字段/未命中返回 null；非法 IP 抛
+    /// QzdbException(InvalidIp)（与 Find/FindFields 一致）。字段名归一化规则与
+    /// Get/HasField 一致。原生数值字段仍需格式化字符串。
+    /// </summary>
+    public string? FindField(string ipStr, string field) => FindField(ipStr.AsSpan(), field);
+
+    /// <summary>单字段零分配查询（ReadOnlySpan 重载）。</summary>
+    public string? FindField(ReadOnlySpan<char> ipSpan, string field)
+    {
+        var snap = RequireSnapshot();
+        int fi = FieldIndexCore(snap, field);
+        if (fi < 0) return null;
+        return FindFieldByIndex(snap, ipSpan, fi);
+    }
+
+    /// <summary>按预解析下标单字段直出；典型用法见 <see cref="FieldIndex"/>。</summary>
+    public string? FindFieldByIndex(string ipStr, int fieldIndex) => FindFieldByIndex(ipStr.AsSpan(), fieldIndex);
+
+    /// <summary>按预解析下标单字段直出。</summary>
+    public string? FindFieldByIndex(ReadOnlySpan<char> ipSpan, int fieldIndex)
+    {
+        var snap = RequireSnapshot();
+        if (fieldIndex < 0) return null;
+        return FindFieldByIndex(snap, ipSpan, fieldIndex);
+    }
+
+    private static unsafe string? FindFieldByIndex(Snapshot snap, ReadOnlySpan<char> ipSpan, int fieldIndex)
+    {
+        if (ipSpan.IsEmpty || !TryParseIp(ipSpan, out var v4, out var v6High, out var v6Low, out var isV4))
+            throw new QzdbException(ErrorCode.InvalidIp, $"Invalid IP address: '{ipSpan.ToString()}'");
+
+        uint rowId = isV4 ? TrieWalkV4(snap, v4) : TrieWalkV6(snap, v6High, v6Low);
+        if (rowId == 0) return null;
+
+        if (snap._dataPtr != null)
+            return ResolveFieldCore(snap, snap._dataPtr, rowId, fieldIndex);
+        fixed (byte* bp = snap._data.Span)
+            return ResolveFieldCore(snap, bp, rowId, fieldIndex);
+    }
+
+    private static unsafe string? ResolveFieldCore(Snapshot snap, byte* bp, uint rowId, int fi)
+    {
+        uint entryId = SelectEntryId(snap, bp, rowId);
+        if (entryId == 0) return null;
+        int gi = snap._groupIndex;
+        if ((uint)gi >= (uint)snap._groupFieldCounts.Length) return null;
+        if (fi >= snap._groupFieldCounts[gi]) return null;
+        if (entryId >= snap._groupEntryCounts[gi]) return null;
+
+        int stride = snap._groupStrides[gi];
+        if (stride <= 0) return null;
+        long entryOff = snap._groupEntryOffsets[gi] + (long)entryId * stride;
+        if (entryOff < 0 || entryOff + stride > snap._dataLen) return null;
+
+        int w = snap._groupFieldWidths[gi][fi];
+        int off = snap._groupFieldOffsets[gi][fi];
+        bool native = snap._groupFieldNative[gi][fi];
+        int nt = native ? snap._groupFieldNativeType[gi][fi] : 0;
+        // 原生浮点按 float32(4) / float64(8) 取整宽；其余（池下标 / 原生整数）与
+        // ReadUintWidth 同口径（width>3 读 4 字节，值域恒为 u32）。
+        int need = native && nt == 1 ? (w == 4 ? 4 : 8)
+                 : (w <= 1 ? 1 : w == 2 ? 2 : w == 3 ? 3 : 4);
+        if (w < 1 || off < 0 || off + need > stride) return null;
+        byte* p = bp + entryOff + off;
+
+        if (native)
+        {
+            if (nt == 1)
+            {
+                if (w == 4) return FormatFloat6(Unsafe.ReadUnaligned<float>(p));
+                if (w == 8) return FormatFloat6(Unsafe.ReadUnaligned<double>(p));
+                return null;
+            }
+            return ReadUintWidthPtr(p, w).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var pool = snap._pools[gi][fi];
+        uint idx = ReadUintWidthPtr(p, w);
+        return idx < (uint)pool.Length ? pool[(int)idx] : "";
+    }
+
+    #endregion
+
     /// <summary>Returns the (Geo, Asn, Usage) pool indices for a row id; default when rowId is out of range.</summary>
     public (uint Geo, uint Asn, uint Usage) LookupIds(uint rowId)
     {
@@ -1522,6 +1660,12 @@ public sealed class QzdbReader : IDisposable
         bool* active = stackalloc bool[BatchW];
         ErrQuad errs = default;
 
+        // 连续同 rowId 快路：日志/WAF/CDN 流量按 /24 聚集，相邻 IP 常共享同一
+        // IPRow。GeoInfo 是不可变对象，可安全在批内复用，跳过 IPRow 读取与
+        // 解码缓存哈希探查（命中时零分配）。
+        uint lastRowId = 0;
+        GeoInfo? lastInfo = null;
+
         for (int baseIdx = 0; baseIdx < total; baseIdx += BatchW)
         {
             int chunk = Math.Min(BatchW, total - baseIdx);
@@ -1612,15 +1756,27 @@ public sealed class QzdbReader : IDisposable
                 }
                 else if (rowIds[j] == 0)
                 {
+                    lastRowId = 0;
+                    lastInfo = null;
                     results[baseIdx + j] = new BatchResult(null, null, ip);
                 }
                 else
                 {
                     try
                     {
-                        var info = fields == null || fields.Length == 0
-                            ? ResolveRowId(snap, rowIds[j])
-                            : ResolveRowIdFields(snap, rowIds[j], fields);
+                        GeoInfo? info;
+                        if (rowIds[j] == lastRowId)
+                        {
+                            info = lastInfo; // 连续同 rowId：直接复用不可变对象
+                        }
+                        else
+                        {
+                            info = fields == null || fields.Length == 0
+                                ? ResolveRowId(snap, bp, rowIds[j])
+                                : ResolveRowIdFields(snap, bp, rowIds[j], fields);
+                            lastRowId = rowIds[j];
+                            lastInfo = info;
+                        }
                         results[baseIdx + j] = new BatchResult(info, null, ip);
                     }
                     catch (QzdbException e)
@@ -2102,24 +2258,38 @@ public sealed class QzdbReader : IDisposable
 
     #region Resolve
 
+    /// <summary>
+    /// 热路径选维：在已固定的数据指针上直接读 IPRow。Snapshot 构造期
+    /// ValidateSectionBounds 已校验 _offIPRow + _rowCount * _ipRowSize 落在文件内，
+    /// ParseRowSchema 已校验每个字段 foff+width &lt;= stride，因此这里只需一次
+    /// rowId &lt; rowCount 判断，不再逐次做 Span 边界检查或 GC.KeepAlive。
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint SelectEntryId(Snapshot snap, uint rowId)
+    private static unsafe uint SelectEntryId(Snapshot snap, byte* bp, uint rowId)
     {
-        if (rowId >= (uint)snap._rowCount) return 0;
+        if (bp == null || rowId == 0 || rowId >= (uint)snap._rowCount) return 0;
 
-        var span = snap._data.Span;
-        long rOff = snap._offIPRow + (long)rowId * snap._ipRowSize;
-        if (rOff < 0 || rOff + snap._ipRowSize > span.Length) return 0;
-
-        uint geoId = ReadUintWidth(span, (int)(rOff + snap._rowGeoOffset), snap._rowGeoWidth);
-        uint asnId = snap._rowAsnWidth > 0 ? ReadUintWidth(span, (int)(rOff + snap._rowAsnOffset), snap._rowAsnWidth) : 0;
-        uint usageId = snap._rowUsageWidth > 0 ? ReadUintWidth(span, (int)(rOff + snap._rowUsageOffset), snap._rowUsageWidth) : 0;
-        GC.KeepAlive(snap);
+        byte* row = bp + snap._offIPRow + (long)rowId * snap._ipRowSize;
+        uint geoId = ReadUintWidthPtr(row + snap._rowGeoOffset, snap._rowGeoWidth);
+        uint asnId = snap._rowAsnWidth > 0
+            ? ReadUintWidthPtr(row + snap._rowAsnOffset, snap._rowAsnWidth) : 0;
+        uint usageId = snap._rowUsageWidth > 0
+            ? ReadUintWidthPtr(row + snap._rowUsageOffset, snap._rowUsageWidth) : 0;
 
         int gi = snap._groupIndex;
-        if (gi < 0 || gi >= snap._groupDimMasks.Length) return 0;
+        if ((uint)gi >= (uint)snap._groupDimMasks.Length) return 0;
         int mask = snap._groupDimMasks[gi];
         return (mask & 0x02) != 0 ? asnId : (mask & 0x04) != 0 ? usageId : geoId;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe uint SelectEntryId(Snapshot snap, uint rowId)
+    {
+        // 已固定指针版本见下方的 (snap, bp, rowId) 重载。
+        if (snap._dataPtr != null)
+            return SelectEntryId(snap, snap._dataPtr, rowId);
+        fixed (byte* bp = snap._data.Span)
+            return SelectEntryId(snap, bp, rowId);
     }
 
     private static GeoInfo? ResolveRowId(Snapshot snap, uint rowId)
@@ -2128,9 +2298,23 @@ public sealed class QzdbReader : IDisposable
         return entryId == 0 ? null : ResolveGeo(snap, entryId);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe GeoInfo? ResolveRowId(Snapshot snap, byte* bp, uint rowId)
+    {
+        uint entryId = SelectEntryId(snap, bp, rowId);
+        return entryId == 0 ? null : ResolveGeo(snap, entryId);
+    }
+
     private static GeoInfo? ResolveRowIdFields(Snapshot snap, uint rowId, string[] fields)
     {
         uint entryId = SelectEntryId(snap, rowId);
+        return entryId == 0 ? null : ResolveGeoFields(snap, entryId, fields);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe GeoInfo? ResolveRowIdFields(Snapshot snap, byte* bp, uint rowId, string[] fields)
+    {
+        uint entryId = SelectEntryId(snap, bp, rowId);
         return entryId == 0 ? null : ResolveGeoFields(snap, entryId, fields);
     }
 
@@ -2283,6 +2467,20 @@ public sealed class QzdbReader : IDisposable
             return v.ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
         }
         return v.ToString("F6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>热路径裸指针读取：调用方必须保证 width ∈ [1,4] 且指针范围已由
+    /// 加载期段校验 / 行 schema 校验覆盖（与 ReadUintWidth 同一契约）。</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe uint ReadUintWidthPtr(byte* p, int width)
+    {
+        return width switch
+        {
+            <= 1 => *p,
+            2 => Unsafe.ReadUnaligned<ushort>(p),
+            3 => (uint)(p[0] | (p[1] << 8) | (p[2] << 16)),
+            _ => Unsafe.ReadUnaligned<uint>(p)
+        };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -596,17 +596,23 @@ func (s *Snapshot) parseGroups() error {
 
 func (s *Snapshot) parseGroupSchema(groups int) error {
 	d := s.data
-	if s.offGroupSchema == 0 || s.offGroupSchema+2 > uint64(len(d)) {
+	if s.offGroupSchema == 0 {
 		return nil
+	}
+	if s.offGroupSchema+2 > uint64(len(d)) {
+		return newErr(ErrCodeCorrupted, "group schema header is out of bounds")
 	}
 	sp := s.offGroupSchema
 	gsGroupCount := int(safeReadU16(d, sp))
 	sp += 2
+	if gsGroupCount < groups {
+		return newErr(ErrCodeCorrupted, fmt.Sprintf("group schema covers %d groups, metadata declares %d", gsGroupCount, groups))
+	}
 	maxGs := min(gsGroupCount, groups)
 	maxInt := uint64(^uint(0) >> 1)
 	for gi := 0; gi < maxGs; gi++ {
 		if sp+16 > uint64(len(d)) {
-			break
+			return newErr(ErrCodeCorrupted, "group schema is truncated")
 		}
 		s.groupIds[gi] = safeReadU16(d, sp)
 		sp += 2
@@ -617,10 +623,10 @@ func (s *Snapshot) parseGroupSchema(groups int) error {
 		sp += 4
 		sp += 4
 		if fldCount < 1 || fldCount > 255 || sp+uint64(fldCount)*12 > uint64(len(d)) {
-			break
+			return newErr(ErrCodeCorrupted, fmt.Sprintf("invalid group schema field count for group %d: %d", gi, fldCount))
 		}
 		if fldCount != s.groupFieldCounts[gi] {
-			break
+			return newErr(ErrCodeCorrupted, fmt.Sprintf("group schema fieldCount %d != metadata fieldCount %d for group %d", fldCount, s.groupFieldCounts[gi], gi))
 		}
 		if strideU < 1 || strideU > 4096 || strideU > maxInt || strideU > uint64(len(d)) {
 			return newErr(ErrCodeCorrupted, fmt.Sprintf("invalid group schema stride for group %d: %d", gi, strideU))
@@ -845,21 +851,22 @@ func (s *Snapshot) parsePools() error {
 				continue
 			}
 			if poolCursor+4 > poolEnd {
-				list[f] = []string{}
-				continue
+				return newErr(ErrCodeCorrupted, fmt.Sprintf("string pool %d/%d header exceeds POOLS section", g, f))
 			}
 			count := safeReadU32(d, poolCursor)
 			poolCursor += 4
 			if s.offRowSchema > 0 {
 				poolCursor += 4
 			}
-			if count == 0 || count > maxPoolCount {
+			if count > maxPoolCount {
+				return newErr(ErrCodeCorrupted, fmt.Sprintf("string pool %d/%d count %d exceeds limit", g, f, count))
+			}
+			if count == 0 {
 				list[f] = []string{}
 				continue
 			}
 			if poolCursor+uint64(count+1)*4 > poolEnd {
-				list[f] = []string{}
-				continue
+				return newErr(ErrCodeCorrupted, fmt.Sprintf("string pool %d/%d offset table exceeds POOLS section", g, f))
 			}
 			offsets := make([]uint32, count+1)
 			for o := range offsets {
@@ -876,14 +883,12 @@ func (s *Snapshot) parsePools() error {
 				poolEnd = uint64(len(d))
 			}
 			if strBase > poolEnd {
-				list[f] = []string{}
-				continue
+				return newErr(ErrCodeCorrupted, fmt.Sprintf("string pool %d/%d data start exceeds POOLS section", g, f))
 			}
 			avail := poolEnd - strBase
 			tail := uint64(offsets[count])
 			if tail > avail {
-				list[f] = []string{}
-				continue
+				return newErr(ErrCodeCorrupted, fmt.Sprintf("string pool tail %d exceeds available %d", tail, avail))
 			}
 			strs := make([]string, count)
 			var arena []byte
@@ -897,7 +902,7 @@ func (s *Snapshot) parsePools() error {
 				start := offsets[idx]
 				end := offsets[idx+1]
 				if start < prevEnd || end < start || uint64(end) > tail {
-					continue
+					return newErr(ErrCodeCorrupted, fmt.Sprintf("invalid string pool offsets [%d, %d] (prev=%d, tail=%d)", start, end, prevEnd, tail))
 				}
 				prevEnd = end
 				if end > start {
@@ -1609,6 +1614,233 @@ func (r *QzdbReader) FindFields(ipStr string, fields []string) (*GeoInfo, error)
 		return nil, nil
 	}
 	return projectGeo(s.getOrDecodeGeoInfo(rowID), fields), nil
+}
+
+// ---------- 零分配查询 API（缓存命中 0 次堆分配） ----------
+
+// findRowIDOn 在已取快照上解析 IP 并返回 rowId；空/非法 IP 返回 (0, nil)。
+func findRowIDOn(s *Snapshot, ipStr string) (uint32, error) {
+	if ipStr == "" {
+		return 0, nil
+	}
+	res, ok := fastParseIp(ipStr)
+	if !ok {
+		return 0, nil
+	}
+	if res.isV4 {
+		if !s.hasV4 {
+			return 0, nil
+		}
+		return s.trieWalkV4(res.v4)
+	}
+	if !s.hasV6 {
+		return 0, nil
+	}
+	return s.trieWalkV6(res.v6)
+}
+
+// FindView 返回快照解码缓存中的共享只读 *GeoInfo；缓存命中时零堆分配。
+//
+// 契约（§4/§9.6）：GeoInfo 的所有字段均为只读，可安全跨 goroutine 共享。
+// 调用方绝不能修改返回值（尤其 Values 切片）；需要可变副本时用 Find / FindInto。
+// 这是 FindBatch 的热路径实现，也是高并发只读查询的首选入口。
+func (r *QzdbReader) FindView(ipStr string) (*GeoInfo, error) {
+	s := r.snapshot()
+	if s == nil {
+		return nil, ErrClosed
+	}
+	rowID, err := findRowIDOn(s, ipStr)
+	if err != nil || rowID == 0 {
+		return nil, err
+	}
+	return s.getOrDecodeGeoInfo(rowID), nil
+}
+
+// FindViewUint 同 FindView，输入 IPv4 uint32。
+func (r *QzdbReader) FindViewUint(ipInt uint32) (*GeoInfo, error) {
+	s := r.snapshot()
+	if s == nil {
+		return nil, ErrClosed
+	}
+	if !s.hasV4 {
+		return nil, nil
+	}
+	rowID, err := s.trieWalkV4(ipInt)
+	if err != nil || rowID == 0 {
+		return nil, err
+	}
+	return s.getOrDecodeGeoInfo(rowID), nil
+}
+
+// FindInto 把命中结果复制进调用方复用的 dst，命中返回 true。
+//
+// dst 可跨多次查询复用：Values 容量足够时完全不分配（首次或扩容除外），
+// 因此适合「每次查询后立即消费」的热循环。dst 与内部缓存解耦，调用方可自由修改。
+// dst 为 nil 时返回 false 且不报错（非法 IP 同样 false）。
+func (r *QzdbReader) FindInto(ipStr string, dst *GeoInfo) (bool, error) {
+	if dst == nil {
+		return false, nil
+	}
+	g, err := r.FindView(ipStr)
+	if err != nil || g == nil {
+		return false, err
+	}
+	if cap(dst.Values) >= len(g.Values) {
+		dst.Values = dst.Values[:len(g.Values)]
+	} else {
+		dst.Values = make([]string, len(g.Values))
+	}
+	copy(dst.Values, g.Values)
+	dst.FieldNames = g.FieldNames // 只读共享元数据
+	dst.normMap = g.normMap
+	dst.numeric = g.numeric
+	dst.pipe = g.pipe // 缓存已预编码的 to_pipe 文本
+	dst.cacheKey = g.cacheKey
+	return true, nil
+}
+
+// FieldIndex 返回字段名的文件内下标（归一化匹配）；未知字段返回 -1。
+// 零分配：已归一化名字走哈希表，带 '_'/'-' 的名字退化为 O(字段数) 扫描，
+// 仅用于 FieldIndex/FindField 的一次性预解析，不进入每次查询的热路径。
+func (r *QzdbReader) FieldIndex(name string) int {
+	s := r.snapshot()
+	if s == nil || name == "" {
+		return -1
+	}
+	return s.fieldIndex(name)
+}
+
+func (s *Snapshot) fieldIndex(name string) int {
+	if name == "" {
+		return -1
+	}
+	// 快路径：名字本身已归一化（全小写、无 _/-）时直接哈希查找，零分配。
+	normalized := true
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || c == '-' || (c >= 'A' && c <= 'Z') {
+			normalized = false
+			break
+		}
+	}
+	if normalized {
+		if idx, ok := s.normalizedMap[name]; ok {
+			return idx
+		}
+		return -1
+	}
+	// 慢路径：逐字段零分配归一化比较（字段数通常 <= 25）。
+	for i, fn := range s.fieldNames {
+		if normalizedEqual(name, fn) {
+			return i
+		}
+	}
+	return -1
+}
+
+// normalizedEqual 零分配比较：key 与 target 都按归一化规则（小写、去 '_'/'-'）
+// 比较，等价于 normalizeKey(key) == normalizeKey(target)，但不产生字符串分配。
+func normalizedEqual(key, target string) bool {
+	j := 0
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c == '_' || c == '-' {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		for j < len(target) && (target[j] == '_' || target[j] == '-') {
+			j++
+		}
+		if j >= len(target) {
+			return false
+		}
+		t := target[j]
+		if t >= 'A' && t <= 'Z' {
+			t += 'a' - 'A'
+		}
+		if c != t {
+			return false
+		}
+		j++
+	}
+	for j < len(target) && (target[j] == '_' || target[j] == '-') {
+		j++
+	}
+	return j == len(target)
+}
+
+// FindField 只返回一个字段的字符串（缓存/池内字符串，零拷贝）。
+// 未命中、非法 IP 或未知字段返回 ("", nil)；只有 reader 已关闭或库损坏才返回 error。
+// 字段名归一化规则与 Get/HasField 一致。
+func (r *QzdbReader) FindField(ipStr, field string) (string, error) {
+	s := r.snapshot()
+	if s == nil {
+		return "", ErrClosed
+	}
+	idx := s.fieldIndex(field)
+	if idx < 0 {
+		return "", nil
+	}
+	return r.findFieldIndexOn(s, ipStr, idx)
+}
+
+// FindFieldIndex 按预解析下标直接返回字段值，跳过完整 GeoInfo 构造。
+// 典型用法：启动时用 FieldIndex 预解析 country_code/asn/usage_type 等下标，
+// 线上热路径只调用 FindFieldIndex，缓存命中时 0 次堆分配。
+func (r *QzdbReader) FindFieldIndex(ipStr string, fieldIndex int) (string, error) {
+	s := r.snapshot()
+	if s == nil {
+		return "", ErrClosed
+	}
+	if fieldIndex < 0 {
+		return "", nil
+	}
+	return r.findFieldIndexOn(s, ipStr, fieldIndex)
+}
+
+func (r *QzdbReader) findFieldIndexOn(s *Snapshot, ipStr string, fieldIndex int) (string, error) {
+	rowID, err := findRowIDOn(s, ipStr)
+	if err != nil || rowID == 0 {
+		return "", err
+	}
+	if v, ok := s.readFieldValue(rowID, fieldIndex); ok {
+		return v, nil
+	}
+	return "", nil
+}
+
+// readFieldValue 直接从 GeoEntry 读取单字段，不构造 GeoInfo、不触碰解码缓存。
+// 字符串池字段返回池内不可变 string（零拷贝）；原生标量字段按契约格式化。
+func (s *Snapshot) readFieldValue(rowID uint32, fieldIndex int) (string, bool) {
+	entryID, entryOff, fc, ok := s.resolveEntry(rowID)
+	if !ok || entryID == 0 || fieldIndex < 0 || fieldIndex >= fc {
+		return "", false
+	}
+	gi := s.groupIndex
+	widths := s.groupFieldWidths[gi]
+	offsets := s.groupFieldOffsets[gi]
+	natives := s.groupFieldNative[gi]
+	natTypes := s.groupFieldNativeType[gi]
+	pools := s.groupPools[gi]
+	if fieldIndex >= len(widths) || fieldIndex >= len(offsets) {
+		return "", false
+	}
+	fo := entryOff + uint64(offsets[fieldIndex])
+	w := widths[fieldIndex]
+	if natives != nil && fieldIndex < len(natives) && natives[fieldIndex] {
+		nt := 0
+		if natTypes != nil && fieldIndex < len(natTypes) {
+			nt = natTypes[fieldIndex]
+		}
+		return s.readNativeValue(fo, w, nt), true
+	}
+	idx := s.readUintWidth(fo, w)
+	if pools != nil && fieldIndex < len(pools) && int(idx) < len(pools[fieldIndex]) {
+		return pools[fieldIndex][idx], true
+	}
+	return "", true
 }
 
 // ---------- 低级行号 ----------

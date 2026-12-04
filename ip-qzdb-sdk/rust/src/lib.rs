@@ -472,6 +472,31 @@ fn normalize_key(s: &str) -> String {
     out
 }
 
+/// 零分配字段名归一化比较：忽略 '_' / '-'，ASCII 字母小写化。
+/// 用于 `field_index` 热路径，避免为 `country_code` 这类名字每次分配 String。
+fn normalized_eq(a: &str, b: &str) -> bool {
+    let mut bi = b.bytes().peekable();
+    for ca in a.bytes() {
+        if ca == b'_' || ca == b'-' {
+            continue;
+        }
+        let cb = loop {
+            match bi.peek() {
+                Some(&c) if c == b'_' || c == b'-' => {
+                    bi.next();
+                }
+                Some(&c) => break c,
+                None => return false,
+            }
+        };
+        bi.next();
+        if ca.to_ascii_lowercase() != cb.to_ascii_lowercase() {
+            return false;
+        }
+    }
+    bi.all(|c| c == b'_' || c == b'-')
+}
+
 fn is_numeric_field_name(name: &str) -> bool {
     let mut key = [0u8; 9];
     let mut len = 0usize;
@@ -827,6 +852,14 @@ impl GeoData {
 /// +1/-1，零堆分配、零跨核共享写。
 pub struct GeoInfo {
     inner: Arc<GeoData>,
+}
+
+impl GeoInfo {
+    /// 两个句柄是否指向同一份解码数据（缓存命中 / 批内 rowId 复用判定）。
+    #[inline]
+    pub fn ptr_eq(&self, other: &GeoInfo) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 impl Clone for GeoInfo {
@@ -2204,6 +2237,17 @@ impl SnapshotInner {
                 }
                 continue;
             }
+            if off_group_schema > 0 {
+                return Err(err(
+                    ErrorCode::Corrupted,
+                    format!(
+                        "GROUP_SCHEMA group {} fieldCount {} != metadata fieldCount {}",
+                        g,
+                        group_field_widths[g].len(),
+                        fc
+                    ),
+                ));
+            }
             group_strides[g] = fc * pool_idx_size;
             group_field_widths[g] = vec![pool_idx_size; fc];
             group_field_offsets[g] = (0..fc).map(|i| i * pool_idx_size).collect();
@@ -2367,7 +2411,7 @@ impl SnapshotInner {
             off_meta,
             &off_row_schema,
             pool_idx_size,
-        );
+        )?;
 
         // ---- 构建元数据字符串 ----
         // 数据期号 / 覆盖范围（FORMAT §8.2）：Metadata TLV type=5(data_month)、
@@ -2725,6 +2769,126 @@ impl SnapshotInner {
 
     fn resolve_row_id(&self, row_id: u32) -> Option<Arc<GeoInfo>> {
         self.resolve_row_id_entry(row_id).and_then(|e| self.resolve_geo_shared(e))
+    }
+
+    /// 字段名 → 文件内下标（归一化匹配，零堆分配）；未知字段返回 None。
+    pub fn field_index(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        self.schema
+            .field_names
+            .iter()
+            .position(|n| normalized_eq(name, n))
+    }
+
+    /// 解析 IP → rowId（0 = 未命中 / 非法）。
+    #[inline]
+    fn parsed_row_id(&self, parsed: &ParsedIp) -> u32 {
+        match parsed {
+            ParsedIp::V4(v4) => self.trie_row_v4(*v4).unwrap_or(0),
+            ParsedIp::V6(bytes) => self.trie_row_v6(bytes).unwrap_or(0),
+        }
+    }
+
+    /// 单字段直读：跳过整条 GeoEntry 解码与 GeoInfo 构造。
+    ///
+    /// 字符串池字段返回 `FieldVal::Arc`（`Arc<str>` 计数递增，零堆分配）；
+    /// 原生数值字段走 32 字节栈内联缓冲（`FieldVal::Inline`，零堆分配）。
+    pub fn find_field(&self, ip: impl ToIp, field: &str) -> Option<FieldVal<'static>> {
+        let fi = self.field_index(field)?;
+        self.find_field_by_index(ip, fi)
+    }
+
+    /// 按预解析下标单字段直读（配合 `field_index` 进热循环）。
+    pub fn find_field_by_index(
+        &self,
+        ip: impl ToIp,
+        field_index: usize,
+    ) -> Option<FieldVal<'static>> {
+        let parsed = ip.to_parsed_ip()?;
+        let row_id = self.parsed_row_id(&parsed);
+        if row_id == 0 {
+            return None;
+        }
+        let entry_id = self.resolve_row_id_entry(row_id)?;
+        self.read_field_val(entry_id, field_index)
+    }
+
+    /// parsed → owned GeoInfo（批量路径在固定快照上复用）。
+    fn resolve_parsed(&self, parsed: &ParsedIp) -> Option<GeoInfo> {
+        let row_id = self.parsed_row_id(parsed);
+        if row_id == 0 {
+            return None;
+        }
+        self.resolve_row_id_entry(row_id)
+            .and_then(|e| self.resolve_geo_owned(e))
+    }
+
+    /// 从单条 GeoEntry 直读一个字段（不走解码缓存、不构造 GeoInfo）。
+    fn read_field_val(&self, entry_id: u32, fi: usize) -> Option<FieldVal<'static>> {
+        let gi = self.group_index;
+        let fc = *self.group_field_counts.get(gi)?;
+        if entry_id == 0 || fi >= fc {
+            return None;
+        }
+        if entry_id as usize >= *self.group_entry_counts.get(gi)? as usize {
+            return None;
+        }
+        let stride = *self.group_strides.get(gi)?;
+        if stride == 0 {
+            return None;
+        }
+        let entry_off = entry_off_of(
+            self.off_geo_entries,
+            self.group_entry_offsets[gi],
+            entry_id,
+            stride,
+        );
+        let d = self.data.as_slice();
+        if entry_off > d.len() || stride > d.len() - entry_off {
+            return None;
+        }
+        let w = *self.group_field_widths.get(gi)?.get(fi)?;
+        let foff = *self.group_field_offsets.get(gi)?.get(fi)?;
+        if w == 0 || foff > stride || w > stride - foff {
+            return None;
+        }
+        let fo = entry_off.saturating_add(foff);
+        let native = *self.group_field_native.get(gi)?.get(fi)?;
+        if native {
+            let nat_type = *self.group_field_native_type.get(gi)?.get(fi)?;
+            let mut buf = [0u8; 32];
+            let fmt = if nat_type == 1 {
+                if w == 4 {
+                    let bits = safe_read_u32(d, fo).unwrap_or(0);
+                    fmt_native_float_buf(f32::from_bits(bits) as f64, &mut buf)
+                } else {
+                    let bits = safe_read_u64(d, fo).unwrap_or(0);
+                    fmt_native_float_buf(f64::from_bits(bits), &mut buf)
+                }
+            } else {
+                Some(fmt_uint_buf(self.read_uint_width(fo, w), &mut buf))
+            };
+            return Some(match fmt {
+                Some(len) => FieldVal::Inline(InlineBuf::new(buf, len as u8)),
+                None => {
+                    // 与 build_geo_data 一致：超长原生浮点回退堆格式化（合法数据不可达）。
+                    let f = if w == 4 {
+                        f32::from_bits(safe_read_u32(d, fo).unwrap_or(0)) as f64
+                    } else {
+                        f64::from_bits(safe_read_u64(d, fo).unwrap_or(0))
+                    };
+                    FieldVal::Arc(Arc::from(fmt_native_float(f)))
+                }
+            });
+        }
+        let idx = self.read_uint_width(fo, w) as usize;
+        let pools = self.pools.get(gi)?;
+        match pools.get(fi).and_then(|pool| pool.get(idx)) {
+            Some(v) => Some(FieldVal::Arc(Arc::clone(v))),
+            None => Some(FieldVal::EMPTY),
+        }
     }
 
     fn resolve_row_id_entry(&self, row_id: u32) -> Option<u32> {
@@ -3466,12 +3630,12 @@ fn parse_pools(
     off_meta: u64,
     off_row_schema: &u64,
     _pool_idx_size: usize,
-) -> Vec<Vec<Vec<Arc<str>>>> {
+) -> Result<Vec<Vec<Vec<Arc<str>>>>, QzdbError> {
     let mut local_interner = std::collections::HashSet::<Arc<str>>::new();
     let group_count = group_field_counts.len();
     let mut result = vec![Vec::new(); group_count];
     if off_pools == 0 {
-        return result;
+        return Ok(result);
     }
     let pool_end = if off_meta > 0 {
         off_meta as usize
@@ -3489,38 +3653,40 @@ fn parse_pools(
                 continue;
             }
             if pool_cursor + 4 > pool_end {
-                group_pools.push(Vec::new());
-                continue;
+                return Err(err(
+                    ErrorCode::Corrupted,
+                    format!("string pool {}/{} header exceeds POOLS section", g, f),
+                ));
             }
-            let count = safe_read_u32(d, pool_cursor).unwrap_or(0) as usize;
+            let count = ro!(safe_read_u32(d, pool_cursor), "pool_count")? as usize;
             pool_cursor += 4;
             if *off_row_schema > 0 {
                 pool_cursor += 4;
             }
-            if count == 0 || count > 16_000_000 {
+            if count > 16_000_000 {
+                return Err(err(
+                    ErrorCode::Corrupted,
+                    format!("string pool {}/{} count {} exceeds limit", g, f, count),
+                ));
+            }
+            if count == 0 {
                 group_pools.push(Vec::new());
                 continue;
             }
-            let string_data_start = pool_cursor + (count + 1) * 4;
-            if string_data_start > pool_end {
-                group_pools.push(Vec::new());
-                continue;
+            let table_end = pool_cursor
+                .checked_add((count + 1) * 4)
+                .ok_or_else(|| err(ErrorCode::Corrupted, format!("string pool {}/{} offset table overflow", g, f)))?;
+            if table_end > pool_end {
+                return Err(err(
+                    ErrorCode::Corrupted,
+                    format!("string pool {}/{} offset table exceeds POOLS section", g, f),
+                ));
             }
+            let string_data_start = table_end;
             let mut offsets = Vec::with_capacity(count + 1);
-            let mut ok = true;
             for _ in 0..=count {
-                match safe_read_u32(d, pool_cursor) {
-                    Some(v) => offsets.push(v as usize),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
+                offsets.push(ro!(safe_read_u32(d, pool_cursor), "pool_offset")? as usize);
                 pool_cursor += 4;
-            }
-            if !ok || offsets.len() <= count {
-                group_pools.push(Vec::new());
-                continue;
             }
             // 偏移表是累积结构：offsets[i+1] >= offsets[i]，末项为字符串区总字节数。
             // 单调性必须强制校验 —— 仅判断 b <= d.len() 时，伪造表可让每一项都横跨整个
@@ -3530,9 +3696,10 @@ fn parse_pools(
             let avail = pool_end.min(d.len()).saturating_sub(string_data_start);
             let tail = offsets[count];
             if tail > avail {
-                group_pools.push(Vec::new());
-                pool_cursor = string_data_start;
-                continue;
+                return Err(err(
+                    ErrorCode::Corrupted,
+                    format!("string pool {}/{} tail {} exceeds available {}", g, f, tail, avail),
+                ));
             }
             let is_usage = group_field_names
                 .get(g)
@@ -3544,11 +3711,14 @@ fn parse_pools(
             for s in 0..count {
                 let start = offsets[s];
                 let end = offsets[s + 1];
-                // end < start 会让 `end - start` 发生 usize 下溢（debug panic /
-                // release 回绕），进而使 &d[a..b] 区间倒置 panic。
                 if start < prev_end || end < start || end > tail {
-                    strings.push(Arc::from(""));
-                    continue;
+                    return Err(err(
+                        ErrorCode::Corrupted,
+                        format!(
+                            "string pool {}/{} invalid offsets[{}]=[{}, {}] (prev={}, tail={})",
+                            g, f, s, start, end, prev_end, tail
+                        ),
+                    ));
                 }
                 prev_end = end;
                 if end == start {
@@ -3559,35 +3729,39 @@ fn parse_pools(
                     string_data_start.checked_add(start),
                     string_data_start.checked_add(end),
                 ) else {
-                    strings.push(Arc::from(""));
-                    continue;
+                    return Err(err(
+                        ErrorCode::Corrupted,
+                        format!("string pool {}/{} offset overflow", g, f),
+                    ));
                 };
-                if b <= d.len() {
-                    let text = String::from_utf8_lossy(&d[a..b]);
-                    let normalized = if is_usage && text.as_ref() == "Unknown" {
-                        ""
-                    } else {
-                        text.as_ref()
-                    };
-                    let arc: Arc<str> = match local_interner.get(normalized) {
-                        Some(shared) => Arc::clone(shared),
-                        None => {
-                            let a: Arc<str> = Arc::from(normalized);
-                            local_interner.insert(Arc::clone(&a));
-                            a
-                        }
-                    };
-                    strings.push(arc);
-                } else {
-                    strings.push(Arc::from(""));
+                if b > d.len() {
+                    return Err(err(
+                        ErrorCode::Corrupted,
+                        format!("string pool {}/{} string exceeds file", g, f),
+                    ));
                 }
+                let text = String::from_utf8_lossy(&d[a..b]);
+                let normalized = if is_usage && text.as_ref() == "Unknown" {
+                    ""
+                } else {
+                    text.as_ref()
+                };
+                let arc: Arc<str> = match local_interner.get(normalized) {
+                    Some(shared) => Arc::clone(shared),
+                    None => {
+                        let a: Arc<str> = Arc::from(normalized);
+                        local_interner.insert(Arc::clone(&a));
+                        a
+                    }
+                };
+                strings.push(arc);
             }
             pool_cursor = string_data_start.saturating_add(tail);
             group_pools.push(strings);
         }
         result[g] = group_pools;
     }
-    result
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -4285,17 +4459,105 @@ impl QzdbReader {
 
     // ---- 批量 / 流式 ----
 
-    pub fn find_batch(&self, ips: &[&str]) -> Vec<BatchResult> {
-        ips.iter().map(|ip| self.batch_one(ip)).collect()
+    /// 单字段查询：跳过整条 GeoEntry 解码与 GeoInfo 构造。
+    ///
+    /// 字符串池字段返回 `FieldVal::Arc`（`Arc<str>` 计数递增，零堆分配）；
+    /// 原生数值字段返回 `FieldVal::Inline`（32 字节栈内联，零堆分配）。
+    /// 未命中 / 非法 IP / 未知字段均返回 `None`（与 `find` 的未命中语义一致）。
+    pub fn find_field(&self, ip: impl ToIp, field: &str) -> Option<FieldVal<'static>> {
+        self.snap.load().find_field(ip, field)
     }
 
+    /// 按预解析下标单字段查询（配合 [`QzdbReader::field_index`] 进热循环）。
+    pub fn find_field_by_index(
+        &self,
+        ip: impl ToIp,
+        field_index: usize,
+    ) -> Option<FieldVal<'static>> {
+        self.snap.load().find_field_by_index(ip, field_index)
+    }
+
+    /// 字段名 → 文件内下标（归一化匹配，零堆分配）；未知字段返回 None。
+    pub fn field_index(&self, name: &str) -> Option<usize> {
+        self.snap.load().field_index(name)
+    }
+
+    /// 批量查询。连续同 rowId（日志/WAF 流量按 /24 聚集）直接复用上一条
+    /// `GeoInfo`（`Clone` = 一次 `Arc` 计数递增，零堆分配），跳过选维与解码缓存探查。
+    pub fn find_batch(&self, ips: &[&str]) -> Vec<BatchResult> {
+        let snap = self.snapshot();
+        let mut out = Vec::with_capacity(ips.len());
+        let mut last_rid = 0u32;
+        let mut last_info: Option<GeoInfo> = None;
+        for ip in ips {
+            let ip_str = (*ip).to_string();
+            let parsed = match parse_ip(ip) {
+                Some(parsed) => parsed,
+                None => {
+                    last_rid = 0;
+                    last_info = None;
+                    out.push(BatchResult {
+                        ip: ip_str,
+                        geo_info: None,
+                        error: Some(format!("invalid IP address: {:?}", ip)),
+                    });
+                    continue;
+                }
+            };
+            let rid = snap.parsed_row_id(&parsed);
+            let info = if rid != 0 && rid == last_rid {
+                last_info.clone()
+            } else {
+                let info = snap.resolve_parsed(&parsed);
+                last_rid = rid;
+                last_info = info.clone();
+                info
+            };
+            out.push(BatchResult { ip: ip_str, geo_info: info, error: None });
+        }
+        out
+    }
+
+    /// 批量投影查询（同一 `fields` 过滤，因此连续同 rowId 也可整体复用）。
     pub fn find_batch_fields(&self, ips: &[&str], fields: &[&str]) -> Vec<BatchResult> {
         if fields.is_empty() {
             return self.find_batch(ips);
         }
-        ips.iter()
-            .map(|ip| self.batch_one_fields(ip, fields))
-            .collect()
+        let snap = self.snapshot();
+        let mut out = Vec::with_capacity(ips.len());
+        let mut last_rid = 0u32;
+        let mut last_info: Option<GeoInfo> = None;
+        for ip in ips {
+            let ip_str = (*ip).to_string();
+            let parsed = match parse_ip(ip) {
+                Some(parsed) => parsed,
+                None => {
+                    last_rid = 0;
+                    last_info = None;
+                    out.push(BatchResult {
+                        ip: ip_str,
+                        geo_info: None,
+                        error: Some(format!("invalid IP address: {:?}", ip)),
+                    });
+                    continue;
+                }
+            };
+            let rid = snap.parsed_row_id(&parsed);
+            let info = if rid != 0 && rid == last_rid {
+                last_info.clone()
+            } else {
+                let info = if rid == 0 {
+                    None
+                } else {
+                    snap.resolve_fields(rid, fields)
+                };
+                last_rid = rid;
+                last_info = info.clone();
+                info
+            };
+            out.push(BatchResult { ip: ip_str, geo_info: info, error: None });
+        }
+        out
     }
 
     /// 流式查询：惰性迭代，内存恒定（不累积结果）。
@@ -4307,7 +4569,7 @@ impl QzdbReader {
         let ip_str = ip.to_string();
         // 契约 §4：批量路径必须保留「命中 / 未命中 / 非法 IP」三态，
         // 非法 IP 不得被归并到未命中（调用方据此审计输入质量）。
-        // 与 batch_one_fields 一致：只解析一次，复用 parsed 走 find_parsed，
+        // 只解析一次，复用 parsed 走 find_parsed，
         // 避免「判空 parse_ip + find 内再 parse_ip」的双重解析。
         let parsed = match parse_ip(ip) {
             Some(parsed) => parsed,
@@ -4333,31 +4595,6 @@ impl QzdbReader {
         }
     }
 
-    fn batch_one_fields(&self, ip: &str, fields: &[&str]) -> BatchResult {
-        let ip_str = ip.to_string();
-        let parsed = match parse_ip(ip) {
-            Some(parsed) => parsed,
-            None => {
-                return BatchResult {
-                    ip: ip_str,
-                    geo_info: None,
-                    error: Some(format!("invalid IP address: {:?}", ip)),
-                };
-            }
-        };
-        match self.find_parsed_fields(&parsed, fields) {
-            Some(g) => BatchResult {
-                ip: ip_str,
-                geo_info: Some(g),
-                error: None,
-            },
-            None => BatchResult {
-                ip: ip_str,
-                geo_info: None,
-                error: None,
-            },
-        }
-    }
 
     // ---- 元信息自省 ----
 

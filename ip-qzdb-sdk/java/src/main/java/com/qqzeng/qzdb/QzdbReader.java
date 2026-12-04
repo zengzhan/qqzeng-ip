@@ -597,13 +597,22 @@ public final class QzdbReader implements AutoCloseable {
         }
 
         private void parseGroupSchema(int groups) throws QzdbException {
-            if (offGroupSchema <= 0 || offGroupSchema + 2 > dataLen) return;
+            if (offGroupSchema <= 0) return;
+            if (offGroupSchema + 2 > dataLen) {
+                throw new QzdbException(ErrorCode.CORRUPTED, "Group schema header is out of bounds");
+            }
             int sp = (int) offGroupSchema;
             int gsGroupCount = readU16(data, sp);
             sp += 2;
+            if (gsGroupCount < groups) {
+                throw new QzdbException(ErrorCode.CORRUPTED,
+                        "Group schema covers " + gsGroupCount + " groups, metadata declares " + groups);
+            }
             int maxGsGroups = Math.min(gsGroupCount, groups);
             for (int gi = 0; gi < maxGsGroups; gi++) {
-                if (sp + 16 > dataLen) break;
+                if (sp + 16 > dataLen) {
+                    throw new QzdbException(ErrorCode.CORRUPTED, "Group schema is truncated");
+                }
                 groupIds[gi] = readU16(data, sp);
                 sp += 2;
                 int fldCount = readU16(data, sp);
@@ -612,8 +621,15 @@ public final class QzdbReader implements AutoCloseable {
                 long stride = readU32(data, sp) & 0xFFFFFFFFL;
                 sp += 4;
                 sp += 4;
-                if (fldCount < 1 || fldCount > 255 || sp + (long) fldCount * 12 > dataLen) break;
-                if (fldCount != groupFieldCounts[gi]) break;
+                if (fldCount < 1 || fldCount > 255 || sp + (long) fldCount * 12 > dataLen) {
+                    throw new QzdbException(ErrorCode.CORRUPTED,
+                            "Invalid GROUP_SCHEMA field count for group " + gi + ": " + fldCount);
+                }
+                if (fldCount != groupFieldCounts[gi]) {
+                    throw new QzdbException(ErrorCode.CORRUPTED,
+                            "GROUP_SCHEMA group " + gi + " fieldCount " + fldCount
+                                    + " != metadata fieldCount " + groupFieldCounts[gi]);
+                }
                 if (stride < 1 || stride > 4096 || stride > dataLen) {
                     throw new QzdbException(ErrorCode.CORRUPTED,
                             "Invalid GROUP_SCHEMA stride for group " + gi + ": " + stride);
@@ -871,15 +887,19 @@ public final class QzdbReader implements AutoCloseable {
                         continue;
                     }
                     if (poolCursor + 4 > poolEnd) {
-                        groupPoolList[f] = new String[0];
-                        continue;
+                        throw new QzdbException(ErrorCode.CORRUPTED,
+                                "String pool " + g + "/" + f + " header exceeds POOLS section");
                     }
                     long count = readU32(data, (int) poolCursor) & 0xFFFFFFFFL;
                     poolCursor += 4;
                     if (offRowSchema > 0) {
                         poolCursor += 4; // poolSizeBytes（当前构建器在含 ROW_SCHEMA 的 v1 文件中写入）
                     }
-                    if (count <= 0 || count > MAX_POOL_COUNT) {
+                    if (count > MAX_POOL_COUNT) {
+                        throw new QzdbException(ErrorCode.CORRUPTED,
+                                "String pool " + g + "/" + f + " count " + count + " exceeds limit");
+                    }
+                    if (count == 0) {
                         groupPoolList[f] = new String[0];
                         continue;
                     }
@@ -887,8 +907,8 @@ public final class QzdbReader implements AutoCloseable {
                     long offsetsStart = poolCursor;
                     long stringDataStart = poolCursor + (count + 1) * 4;
                     if (stringDataStart > poolEnd) {
-                        groupPoolList[f] = new String[0];
-                        continue;
+                        throw new QzdbException(ErrorCode.CORRUPTED,
+                                "String pool " + g + "/" + f + " offset table exceeds POOLS section");
                     }
 
                     // 偏移表是"累积"结构：offsets[i+1] >= offsets[i]，末项 tail 即字符串区总字节数。
@@ -898,9 +918,8 @@ public final class QzdbReader implements AutoCloseable {
                     long avail = dataLen - stringDataStart;
                     long tail = readU32(data, (int) (offsetsStart + count * 4)) & 0xFFFFFFFFL;
                     if (tail > avail) {
-                        groupPoolList[f] = new String[0];
-                        poolCursor = stringDataStart;
-                        continue;
+                        throw new QzdbException(ErrorCode.CORRUPTED,
+                                "String pool " + g + "/" + f + " tail " + tail + " exceeds available " + avail);
                     }
 
                     String[] strings = new String[cnt];
@@ -912,8 +931,9 @@ public final class QzdbReader implements AutoCloseable {
                         long start = readU32(data, (int) (offsetsStart + (long) i * 4)) & 0xFFFFFFFFL;
                         long end = readU32(data, (int) (offsetsStart + (long) (i + 1) * 4)) & 0xFFFFFFFFL;
                         if (start < prevEnd || end < start || end > tail) {
-                            strings[i] = "";
-                            continue;
+                            throw new QzdbException(ErrorCode.CORRUPTED,
+                                    "String pool " + g + "/" + f + " has invalid offsets[" + i + "]=["
+                                            + start + ", " + end + "] (prev=" + prevEnd + ", tail=" + tail + ")");
                         }
                         prevEnd = end;
                         String val = (end == start) ? "" : readUtf8(data, (int) (stringDataStart + start), (int) (end - start));
@@ -1018,6 +1038,24 @@ public final class QzdbReader implements AutoCloseable {
                 }
             }
             return "";
+        }
+
+        /**
+         * 单字段直读：按 entryId + 字段下标直接从 GeoEntry 读取，不构造 GeoInfo、
+         * 不触碰解码缓存。字符串字段返回池内 String 引用（零分配）。
+         */
+        String readDecodedField(int entryId, int fi) {
+            if (entryId <= 0 || entryId >= groupEntryCounts[groupIndex] || fi < 0
+                    || fi >= groupFieldCounts[groupIndex]) {
+                return null;
+            }
+            int stride = groupStrides[groupIndex];
+            if (stride <= 0) return null;
+            long entryOff = groupEntryOffsets[groupIndex] + (long) entryId * stride;
+            if (entryOff < 0 || entryOff + stride > dataLen) return null;
+            return readFieldValue(entryOff, fi, groupFieldWidths[groupIndex],
+                    groupFieldOffsets[groupIndex], groupFieldNative[groupIndex],
+                    groupFieldNativeType[groupIndex], pools[groupIndex]);
         }
 
         /** 原生标量字段解码（§6.6 / FORMAT §10.5 统一契约）：int 原样；float 走 formatNativeFloat。 */
@@ -1312,6 +1350,89 @@ public final class QzdbReader implements AutoCloseable {
     }
 
     /**
+     * 字段名 → 文件内下标（归一化匹配）；未知字段返回 -1。零分配：已归一化名字直接
+     * 查哈希表，含 '_'/'-'/大写的名字退化为一次性 O(字段数) 扫描。
+     */
+    public int fieldIndex(String field) {
+        Snapshot snap = acquireSnapshot();
+        try {
+            return fieldIndexCore(snap, field);
+        } finally {
+            snap.releasePin();
+        }
+    }
+
+    private static int fieldIndexCore(Snapshot snap, String field) {
+        if (field == null || field.isEmpty()) return -1;
+        boolean alreadyNormalized = true;
+        for (int i = 0; i < field.length(); i++) {
+            char c = field.charAt(i);
+            if (c == '_' || c == '-' || (c >= 'A' && c <= 'Z')) { alreadyNormalized = false; break; }
+        }
+        if (alreadyNormalized) {
+            Integer idx = snap.normalizedFieldMap.get(field);
+            return idx == null ? -1 : idx;
+        }
+        String[] names = snap.fieldNames;
+        for (int i = 0; i < names.length; i++) {
+            if (normalizedEquals(field, names[i])) return i;
+        }
+        return -1;
+    }
+
+    /** 零分配归一化比较（小写化并忽略 '_'/'-'）。 */
+    private static boolean normalizedEquals(String key, String target) {
+        if (target == null) return false;
+        int j = 0;
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (c == '_' || c == '-') continue;
+            if (c >= 'A' && c <= 'Z') c = (char) (c + 32);
+            while (j < target.length() && (target.charAt(j) == '_' || target.charAt(j) == '-')) j++;
+            if (j >= target.length()) return false;
+            char t = target.charAt(j);
+            if (t >= 'A' && t <= 'Z') t = (char) (t + 32);
+            if (c != t) return false;
+            j++;
+        }
+        while (j < target.length() && (target.charAt(j) == '_' || target.charAt(j) == '-')) j++;
+        return j == target.length();
+    }
+
+    /**
+     * 单字段直出：只返回指定字段，不构造 GeoInfo。命中缓存/字符串池时零分配；
+     * 未命中或未知字段返回 null；非法 IP 抛 {@link QzdbException}（与 find 一致）。
+     */
+    public String findField(String ipStr, String field) {
+        Snapshot snap = acquireSnapshot();
+        try {
+            int fi = fieldIndexCore(snap, field);
+            if (fi < 0) return null;
+            return findFieldByIndexOn(snap, ipStr, fi);
+        } finally {
+            snap.releasePin();
+        }
+    }
+
+    /** 按预解析下标单字段直出（配合 {@link #fieldIndex(String)} 进入热循环）。 */
+    public String findFieldByIndex(String ipStr, int fieldIndex) {
+        if (fieldIndex < 0) return null;
+        Snapshot snap = acquireSnapshot();
+        try {
+            return findFieldByIndexOn(snap, ipStr, fieldIndex);
+        } finally {
+            snap.releasePin();
+        }
+    }
+
+    private static String findFieldByIndexOn(Snapshot snap, String ipStr, int fieldIndex) {
+        int rowId = parseAndLookupRowId(snap, ipStr);
+        int entryId = resolveEntryId(snap, rowId);
+        if (entryId <= 0) return null;
+        return snap.readDecodedField(entryId, fieldIndex);
+    }
+
+    /**
      * 查询并返回 pipe 分隔的结果字符串（格式：field1|field2|...|fieldN）。
      * 与其余 7 语言契约一致（API_CONTRACT §find_str）：非法 IP 与未命中均返回 ""。
      * 非法 IP 走无异常快速路径，避免构造异常栈。
@@ -1361,46 +1482,45 @@ public final class QzdbReader implements AutoCloseable {
      * 未命中返回 empty。
      */
     private static Optional<GeoInfo> findOnSnapshot(Snapshot snap, String ipStr, String[] fieldFilter) {
+        return resolveRow(snap, parseAndLookupRowId(snap, ipStr), fieldFilter);
+    }
+
+    /** 解析 IP 并走 Trie 得到 rowId（批量与单条共用的唯一解析入口）。非法 IP 抛异常。 */
+    private static int parseAndLookupRowId(Snapshot snap, String ipStr) {
         if (ipStr == null || ipStr.isEmpty()) {
             throw new QzdbException(ErrorCode.INVALID_IP, "IP address string cannot be empty");
         }
         String ip = ipStr;
-        int rowId;
         if (ip.indexOf(':') >= 0) {
             byte[] bytes = V6_SCRATCH.get();
             parseIPv6Into(ip, bytes);
-            rowId = isV4MappedBytes(bytes)
+            return isV4MappedBytes(bytes)
                     ? lookupRowIdUintInternal(snap, v4FromMappedBytes(bytes))
                     : lookupV6Bytes(snap, bytes);
-        } else {
-            rowId = lookupRowIdUintInternal(snap, parseIPv4Uint(ip));
         }
-        return resolveRow(snap, rowId, fieldFilter);
+        return lookupRowIdUintInternal(snap, parseIPv4Uint(ip));
     }
 
-    /** rowId → IPRow → dimensionMask 选维 → GeoEntry 解包（所有 find* 变体的唯一汇聚路径）。 */
-    private static Optional<GeoInfo> resolveRow(Snapshot s, int rowId, String[] fieldFilter) {
-        if (rowId <= 0) {
-            return Optional.empty();
-        }
+    /** rowId → IPRow → dimensionMask 选维（热路径唯一入口）。 */
+    private static int resolveEntryId(Snapshot s, int rowId) {
+        if (rowId <= 0 || rowId >= s.rowCount) return 0;
         long rOff = s.offIPRow + (long) rowId * s.ipRowSize;
-        if (rowId >= s.rowCount || rOff + s.ipRowSize > s.dataLen) {
-            return Optional.empty();
-        }
+        if (rOff < 0 || rOff + s.ipRowSize > s.dataLen) return 0;
+
         int geoId = readUintWidth(s.data, (int) (rOff + s.rowGeoOffset), s.rowGeoWidth);
         int asnId = s.rowAsnWidth > 0 ? readUintWidth(s.data, (int) (rOff + s.rowAsnOffset), s.rowAsnWidth) : 0;
         int usageId = s.rowUsageWidth > 0
                 ? readUintWidth(s.data, (int) (rOff + s.rowUsageOffset), s.rowUsageWidth) : 0;
 
         int dimMask = s.groupDimMasks[s.groupIndex];
-        int entryId;
-        if ((dimMask & 0x02) != 0) {
-            entryId = asnId;
-        } else if ((dimMask & 0x04) != 0) {
-            entryId = usageId;
-        } else {
-            entryId = geoId;
-        }
+        if ((dimMask & 0x02) != 0) return asnId;
+        if ((dimMask & 0x04) != 0) return usageId;
+        return geoId;
+    }
+
+    /** rowId → GeoInfo（所有 find* 变体的唯一解码汇聚路径）。 */
+    private static Optional<GeoInfo> resolveRow(Snapshot s, int rowId, String[] fieldFilter) {
+        int entryId = resolveEntryId(s, rowId);
         if (entryId <= 0) {
             return Optional.empty();
         }
@@ -1444,9 +1564,22 @@ public final class QzdbReader implements AutoCloseable {
         List<BatchResult> results = new ArrayList<>(ips.size());
         Snapshot snap = acquireSnapshot();
         try {
+            // 连续同 rowId 快路：相邻 IP 常落在同一 /24 → 同一 IPRow。GeoInfo
+            // 为只读共享对象，直接复用上一条 Optional，跳过选维与解码缓存探查。
+            int lastRowId = -1;
+            Optional<GeoInfo> lastInfo = Optional.empty();
             for (String ip : ips) {
                 try {
-                    results.add(new BatchResult(ip, findOnSnapshot(snap, ip, fieldFilter), null));
+                    int rowId = parseAndLookupRowId(snap, ip);
+                    Optional<GeoInfo> info;
+                    if (rowId > 0 && rowId == lastRowId) {
+                        info = lastInfo;
+                    } else {
+                        info = resolveRow(snap, rowId, fieldFilter);
+                        lastRowId = rowId;
+                        lastInfo = info;
+                    }
+                    results.add(new BatchResult(ip, info, null));
                 } catch (QzdbException e) {
                     results.add(new BatchResult(ip, Optional.empty(), e));
                 }

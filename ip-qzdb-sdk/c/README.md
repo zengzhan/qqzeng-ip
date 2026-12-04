@@ -36,7 +36,7 @@
 | 项 | 要求 |
 |----|------|
 | 编译器 | GCC ≥ 4.8 或 Clang ≥ 3.5（`-std=c99` 及以上均可） |
-| 系统 | Linux / macOS / *BSD / Windows(MSYS2 MinGW) 均可 |
+| 系统 | Linux / macOS / *BSD（POSIX；Windows 需 WSL 或 MSYS2 POSIX 兼容层，暂不支持原生 Win32/MSVC） |
 | 依赖 | `libc` + `libpthread`（POSIX 线程） |
 | 数据库文件 | `.qzdb` 格式（由官方数据构建工具生成，含所需分组的二进制数据） |
 

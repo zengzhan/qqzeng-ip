@@ -1005,16 +1005,29 @@ class QzdbReader {
       let sp = this._offGroupSchema;
       const gsGroupCount = this.safeReadU16(sp);
       sp += 2;
+      if (gsGroupCount < actualGroups) {
+        throw new QzdbError(
+          `GROUP_SCHEMA covers ${gsGroupCount} groups, metadata declares ${actualGroups}`,
+          QzdbError.CORRUPTED,
+        );
+      }
       const maxGsGroups = Math.min(gsGroupCount, actualGroups);
       for (let gi = 0; gi < maxGsGroups; gi++) {
-        if (16 > dlen - sp) break;
+        if (16 > dlen - sp) {
+          throw new QzdbError('GROUP_SCHEMA is truncated', QzdbError.CORRUPTED);
+        }
         this._groupIds[gi] = this.safeReadU16(sp);
         sp += 2;
         const fldCount = this.safeReadU16(sp);
         sp += 6; // fldCount(2) + entryCount(4)
         const stride = this.safeReadU32(sp);
         sp += 8; // stride(4) + flags(4)
-        if (fldCount * 12 > dlen - sp) break;
+        if (fldCount < 1 || fldCount * 12 > dlen - sp) {
+          throw new QzdbError(
+            `Invalid GROUP_SCHEMA field count for group ${gi}: ${fldCount}`,
+            QzdbError.CORRUPTED,
+          );
+        }
         schemaFldCounts[gi] = fldCount;
         if (stride < 1 || stride > 4096) {
           throw new QzdbError(`Invalid GROUP_SCHEMA stride for group ${gi}: ${stride}`, QzdbError.CORRUPTED);
@@ -1054,11 +1067,10 @@ class QzdbReader {
 
     for (let g = 0; g < actualGroups; g++) {
       if (schemaFldCounts[g] >= 0 && schemaFldCounts[g] !== this._groupFieldCounts[g]) {
-        this._groupStrides[g] = 0;
-        this._groupFieldWidths[g] = null;
-        this._groupFieldOffsets[g] = null;
-        this._groupFieldNative[g] = null;
-        this._groupFieldNativeType[g] = null;
+        throw new QzdbError(
+          `GROUP_SCHEMA group ${g} fieldCount ${schemaFldCounts[g]} != metadata fieldCount ${this._groupFieldCounts[g]}`,
+          QzdbError.CORRUPTED,
+        );
       }
       const fc = this._groupFieldCounts[g];
       if (this._groupStrides[g] === 0) this._groupStrides[g] = fc * this._poolIdxSize;
@@ -1284,11 +1296,16 @@ class QzdbReader {
 
   _ensurePoolsLoaded() {
     if (this._poolsLoaded) return;
-    this._poolsLoaded = true;
 
     const groupCount = this._groupFieldCounts.length;
-    this._groupPools = new Array(groupCount).fill(null);
-    if (this._offPools <= 0) return;
+    // 局部构建、末尾一次性赋值：解析中途抛错时不能把半成品留在实例上，
+    // 否则后续查询会看到 _poolsLoaded=true 而静默返回空串（fail-open）。
+    const groupPools = new Array(groupCount).fill(null);
+    if (this._offPools <= 0) {
+      this._groupPools = groupPools;
+      this._poolsLoaded = true;
+      return;
+    }
 
     let poolCursor = this._offPools;
     const poolEnd = this._offMeta > 0 ? this._offMeta : this._data.length;
@@ -1303,17 +1320,21 @@ class QzdbReader {
           groupPoolList.push([]);
           continue;
         }
-        if (poolCursor + 4 > poolEnd) { groupPoolList.push([]); continue; }
+        if (poolCursor + 4 > poolEnd) {
+          throw new QzdbError(`String pool ${g}/${f} header exceeds POOLS section`, QzdbError.CORRUPTED);
+        }
         const count = this.safeReadU32(poolCursor);
         poolCursor += 4;
         if (this._offRowSchema > 0) poolCursor += 4;
-        if (count === 0 || count > MAX_POOL_COUNT) { groupPoolList.push([]); continue; }
+        if (count > MAX_POOL_COUNT) {
+          throw new QzdbError(`String pool ${g}/${f} count ${count} exceeds limit`, QzdbError.CORRUPTED);
+        }
+        if (count === 0) { groupPoolList.push([]); continue; }
 
         // (count + 1) 个偏移必须整体落在 POOLS section 内。count 直接来自磁盘，
         // 这里是阻止伪造池头把游标推出文件末尾的关键边界。
         if (poolCursor > poolEnd || (count + 1) * 4 > poolEnd - poolCursor) {
-          groupPoolList.push([]);
-          continue;
+          throw new QzdbError(`String pool ${g}/${f} offset table exceeds POOLS section`, QzdbError.CORRUPTED);
         }
 
         const offsets = [];
@@ -1329,7 +1350,9 @@ class QzdbReader {
         // 直接把 Node 进程 OOM 打死（FATAL heap limit），属可远程触发的 DoS。
         // 有 start >= prevEnd && end <= tail 后各段互不重叠且落在 [0, tail]，总量必 <= tail。
         const tail = offsets[count];
-        if (tail > avail) { groupPoolList.push([]); continue; }
+        if (tail > avail) {
+          throw new QzdbError(`String pool ${g}/${f} tail ${tail} exceeds available ${avail}`, QzdbError.CORRUPTED);
+        }
         const gNames = this._groupFieldNames[g];
         const isUsage = !!(gNames && f < gNames.length && GeoInfo.normalizeKey(gNames[f]) === 'usagetype');
         const strings = new Array(count).fill('');
@@ -1337,7 +1360,12 @@ class QzdbReader {
         for (let s = 0; s < count; s++) {
           const start = offsets[s];
           const end = offsets[s + 1];
-          if (start < prevEnd || end < start || end > tail) continue;
+          if (start < prevEnd || end < start || end > tail) {
+            throw new QzdbError(
+              `String pool ${g}/${f} invalid offsets[${s}]=[${start}, ${end}] (prev=${prevEnd}, tail=${tail})`,
+              QzdbError.CORRUPTED,
+            );
+          }
           prevEnd = end;
           if (end > start) {
             let str = d.toString('utf8', strBase + start, strBase + end);
@@ -1348,8 +1376,10 @@ class QzdbReader {
         poolCursor += tail;
         groupPoolList.push(strings);
       }
-      this._groupPools[g] = groupPoolList;
+      groupPools[g] = groupPoolList;
     }
+    this._groupPools = groupPools;
+    this._poolsLoaded = true;
   }
 
   // -------------------------------------------------------------------------
@@ -1591,11 +1621,19 @@ class QzdbReader {
   // -------------------------------------------------------------------------
   // 单条查询 API（§3）
   // -------------------------------------------------------------------------
+  /** 解析结果 → rowId（0 = 未命中 / 不支持 / 已关闭）。批量同 rowId 复用与单字段直出共用。 */
+  _findParsedRowId(result) {
+    if (this._closed || result === null) return 0;
+    if (result.v4 !== null) {
+      if (!this._hasV4 || this._offV4Jump <= 0) return 0;
+      return this._trieWalkV4(result.v4);
+    }
+    if (!this._hasV6 || this._offV6Jump <= 0) return 0;
+    return this._trieWalkV6Buf(result.v6);
+  }
+
   _findParsed(result) {
-    if (this._closed || result === null) return null;
-    if (result.v4 !== null) return this._findUintParsed(result.v4);
-    if (!this._hasV6 || this._offV6Jump <= 0) return null;
-    const rowId = this._trieWalkV6Buf(result.v6);
+    const rowId = this._findParsedRowId(result);
     if (rowId === 0) return null;
     return this._resolveRowId(rowId, this._groupIndex);
   }
@@ -1671,7 +1709,11 @@ class QzdbReader {
   }
 
   _findFieldsParsed(parsed, fieldNames) {
-    const full = this._findParsed(parsed);
+    return this._projectInfo(this._findParsed(parsed), fieldNames);
+  }
+
+  /** 全字段 GeoInfo → 请求字段投影（保留请求顺序、未知字段补 ''，§3）。 */
+  _projectInfo(full, fieldNames) {
     if (full === null) return null;
     const norm = this._normFieldMap;
     const floatAll = this._floatFlags;
@@ -1688,6 +1730,27 @@ class QzdbReader {
       floatFlags[i] = oob ? false : !!floatAll[idx];
     }
     return new GeoInfo(outVals, outNames, floatFlags, null);
+  }
+
+  /** 字段名 → 文件内下标（归一化匹配）；未知字段返回 -1。 */
+  fieldIndex(fieldName) {
+    if (typeof fieldName !== 'string' || fieldName === '') return -1;
+    const idx = this._normFieldMap[GeoInfo.normalizeKey(fieldName)];
+    return idx === undefined ? -1 : idx;
+  }
+
+  /**
+   * 单字段直出：命中解码缓存时直接返回缓存 GeoInfo 内的字符串引用，
+   * 不构造 GeoInfo、不做投影数组（零额外分配）。未知字段 / 未命中 / 非法 IP 返回 null。
+   * 原生数值字段仍需走 find()/findFields() 取格式化后的字符串。
+   */
+  findField(ipStr, fieldName) {
+    const idx = this.fieldIndex(fieldName);
+    if (idx < 0) return null;
+    const info = this._findParsed(_fastParseIpInternal(ipStr));
+    if (info === null) return null;
+    const vals = info._vals;
+    return idx < vals.length ? vals[idx] : null;
   }
 
   findStr(ipStr) {
@@ -1713,17 +1776,76 @@ class QzdbReader {
     }
   }
 
+  /**
+   * 批量查询（§5）。连续同 rowId（日志 / WAF / CDN 流量按 /24 聚集）直接复用
+   * 上一条命中结果，跳过 IPRow 读取、选维与解码缓存探查；三态语义不变。
+   */
   findBatch(ips) {
     if (ips == null) return [];
     const out = [];
-    for (const ip of ips) out.push(this._batchOne(ip, null));
+    let lastRowId = 0;
+    let lastInfo = null;
+    for (const ip of ips) {
+      const parsed = _fastParseIpInternal(ip);
+      if (parsed == null) {
+        lastRowId = 0; lastInfo = null;
+        out.push(new BatchResult(ip, null, new QzdbError('Invalid IP: ' + ip, QzdbError.INVALID_PARAM)));
+        continue;
+      }
+      try {
+        const rowId = this._findParsedRowId(parsed);
+        let info;
+        if (rowId !== 0 && rowId === lastRowId) {
+          info = lastInfo;
+        } else {
+          info = rowId === 0 ? null : this._resolveRowId(rowId, this._groupIndex);
+          lastRowId = rowId;
+          lastInfo = info;
+        }
+        out.push(new BatchResult(ip, info, null));
+      } catch (e) {
+        lastRowId = 0; lastInfo = null;
+        out.push(new BatchResult(ip, null, e instanceof QzdbError ? e : new QzdbError(String(e), QzdbError.CORRUPTED)));
+      }
+    }
     return out;
   }
 
+  /** 批量字段投影；同一 fields 过滤下连续同 rowId 整体复用。 */
   findBatchFields(ips, fields) {
     if (ips == null) return [];
+    const noFilter = fields == null || fields.length === 0;
     const out = [];
-    for (const ip of ips) out.push(this._batchOne(ip, fields));
+    let lastRowId = 0;
+    let lastInfo = null;
+    for (const ip of ips) {
+      const parsed = _fastParseIpInternal(ip);
+      if (parsed == null) {
+        lastRowId = 0; lastInfo = null;
+        out.push(new BatchResult(ip, null, new QzdbError('Invalid IP: ' + ip, QzdbError.INVALID_PARAM)));
+        continue;
+      }
+      try {
+        const rowId = this._findParsedRowId(parsed);
+        let info;
+        if (rowId !== 0 && rowId === lastRowId) {
+          info = lastInfo;
+        } else if (rowId === 0) {
+          info = null;
+          lastRowId = 0;
+          lastInfo = null;
+        } else {
+          const full = this._resolveRowId(rowId, this._groupIndex);
+          info = noFilter ? full : this._projectInfo(full, fields);
+          lastRowId = rowId;
+          lastInfo = info;
+        }
+        out.push(new BatchResult(ip, info, null));
+      } catch (e) {
+        lastRowId = 0; lastInfo = null;
+        out.push(new BatchResult(ip, null, e instanceof QzdbError ? e : new QzdbError(String(e), QzdbError.CORRUPTED)));
+      }
+    }
     return out;
   }
 

@@ -137,7 +137,7 @@ Trie 遍历得到的 `row_id` 映射到 IPRow：
 - 其后按组顺序存放每个组的描述块：
   - **组头（16 字节）**：
     - `groupId (uint16 LE)`：该组的 one-hot 版本档次位掩码（与 `Header.VersionMask` 同编码）
-    - `fieldCount (uint16 LE)`：字段数（必须满足 `fieldCount >= 1` 且与 `GroupMetadataTable` 一致；任何不一致或 `fieldCount == 0` 一律返回 `CORRUPTED` 拒绝加载，禁止静默回退默认布局）
+    - `fieldCount (uint16 LE)`：字段数（当 `OffsetGroupSchema > 0` 时，必须满足 `fieldCount >= 1` 且与 `GroupMetadataTable` 一致；任何不一致或 `fieldCount == 0` 一律返回 `CORRUPTED` 拒绝加载，禁止静默回退默认布局；仅当 `OffsetGroupSchema == 0` 时允许旧格式默认布局）
     - `entryCount (uint32 LE)`：条目数
     - `stride (uint32 LE)`：单条 GeoEntry 字节宽（须满足 `1 <= stride <= 4096`）
     - `flags (uint32 LE)`：组标志位
@@ -157,7 +157,7 @@ Trie 遍历得到的 `row_id` 映射到 IPRow：
   1. `count (uint32 LE)`；若 `OffsetRowSchema > 0` 则后跟 `4` 字节保留字段；
   2. `offsets[count + 1]`（共 `(count + 1) × 4` 字节 `uint32 LE`）；
   3. UTF-8 字符串字节区，总字节数为 `tail = offsets[count]`。
-  - **加载期强制校验（Fail-Closed）**：`count` 与偏移表必须完全落入 `Pools` 段边界内；`tail <= avail`；且偏移表必须严格单调不减（`offsets[0] <= offsets[1] <= ... <= offsets[count]`），任何越界、截断或非单调一律返回 `CORRUPTED`。
+  - **加载期强制校验（Fail-Closed）**：`count` 与偏移表必须完全落入 `Pools` 段边界内；`tail <= avail`；且偏移表必须非递减（`offsets[0] <= offsets[1] <= ... <= offsets[count]`，允许相邻相等以表示合法空字符串），任何越界、截断或递减一律返回 `CORRUPTED`。
 
 ### 6. Metadata TLV 结构（OffsetMeta）
 连续 TLV 条目，每条格式为 `type (uint8)` | `reserved (uint8)` | `length (uint16 LE)` | `value (UTF-8, length 字节)`；遇 `type == 0` 或 `length == 0` 终止，未知 type 跳过：

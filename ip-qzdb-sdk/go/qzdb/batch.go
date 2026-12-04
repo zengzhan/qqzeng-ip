@@ -44,6 +44,12 @@ func (r *QzdbReader) FindBatch(ips []string) []BatchResult {
 	const batchWidth = 4
 	n := len(ips)
 
+	// 连续同 rowId 快路：真实日志/WAF/CDN 流量按 /24 段聚集，相邻 IP 常共享
+	// 同一条 IPRow。GeoInfo 契约规定只读且可跨 goroutine 共享，批内因此可
+	// 直接复用同一指针，跳过 IPRow 读取与缓存哈希探查（命中 0 分配）。
+	var lastRowID uint32
+	var lastGeo *GeoInfo
+
 	for base := 0; base < n; base += batchWidth {
 		chunk := n - base
 		if chunk > batchWidth {
@@ -159,15 +165,23 @@ func (r *QzdbReader) FindBatch(ips []string) []BatchResult {
 			if errs[j] != nil {
 				out[base+j] = BatchResult{IP: ip, GeoInfo: nil, Error: errs[j]}
 			} else if rowIDs[j] == 0 {
+				lastRowID, lastGeo = 0, nil
 				out[base+j] = BatchResult{IP: ip, GeoInfo: nil, Error: nil}
 			} else {
 				func() {
 					defer func() {
 						if rec := recover(); rec != nil {
+							lastRowID, lastGeo = 0, nil
 							out[base+j] = BatchResult{IP: ip, GeoInfo: nil, Error: ErrCorrupted}
 						}
 					}()
-					g := s.extractGeoInfo(rowIDs[j])
+					var g *GeoInfo
+					if rowIDs[j] == lastRowID {
+						g = lastGeo // 连续同 rowId：复用只读缓存对象
+					} else {
+						g = s.getOrDecodeGeoInfo(rowIDs[j])
+					}
+					lastRowID, lastGeo = rowIDs[j], g
 					out[base+j] = BatchResult{IP: ip, GeoInfo: g, Error: nil}
 				}()
 			}
@@ -196,6 +210,10 @@ func (r *QzdbReader) FindBatchFields(ips []string, fields []string) []BatchResul
 	out := make([]BatchResult, len(ips))
 	const batchWidth = 4
 	n := len(ips)
+
+	// 连续同 rowId 快路：投影结果只读，批内相邻同 rowId 复用同一投影对象。
+	var lastRowID uint32
+	var lastProjected *GeoInfo
 
 	for base := 0; base < n; base += batchWidth {
 		chunk := n - base
@@ -307,15 +325,23 @@ func (r *QzdbReader) FindBatchFields(ips []string, fields []string) []BatchResul
 			if errs[j] != nil {
 				out[base+j] = BatchResult{IP: ip, GeoInfo: nil, Error: errs[j]}
 			} else if rowIDs[j] == 0 {
+				lastRowID, lastProjected = 0, nil
 				out[base+j] = BatchResult{IP: ip, GeoInfo: nil, Error: nil}
 			} else {
 				func() {
 					defer func() {
 						if rec := recover(); rec != nil {
+							lastRowID, lastProjected = 0, nil
 							out[base+j] = BatchResult{IP: ip, GeoInfo: nil, Error: ErrCorrupted}
 						}
 					}()
-					g := projectGeo(s.extractGeoInfo(rowIDs[j]), fields)
+					var g *GeoInfo
+					if rowIDs[j] == lastRowID {
+						g = lastProjected
+					} else {
+						g = projectGeo(s.getOrDecodeGeoInfo(rowIDs[j]), fields)
+					}
+					lastRowID, lastProjected = rowIDs[j], g
 					out[base+j] = BatchResult{IP: ip, GeoInfo: g, Error: nil}
 				}()
 			}

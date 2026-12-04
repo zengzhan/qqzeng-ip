@@ -1158,8 +1158,8 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
         return $this->resolveFields($entryId, $this->groupIndex, $fieldNames);
     }
 
-    /** Trie 遍历 + 单维度行读取，返回当前组的 entryId；未命中 / 不支持的族返回 0。 */
-    private function entryIdParsed($v4, $v6): int
+    /** 解析结果 → rowId（已剥离哨兵位；0 = 未命中 / 不支持的族）。批量同 rowId 复用入口。 */
+    private function rowIdParsed($v4, $v6): int
     {
         if ($v4 !== null) {
             if (!$this->hasV4) return 0;
@@ -1168,8 +1168,15 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
             if (!$this->hasV6) return 0;
             $rowId = $this->trieWalkV6($v6);
         }
+        return $rowId === 0 ? 0 : ($rowId & self::SENTINEL_MASK_31);
+    }
+
+    /** Trie 遍历 + 单维度行读取，返回当前组的 entryId；未命中 / 不支持的族返回 0。 */
+    private function entryIdParsed($v4, $v6): int
+    {
+        $rowId = $this->rowIdParsed($v4, $v6);
         if ($rowId === 0) return 0;
-        return $this->readRowDimension($rowId & self::SENTINEL_MASK_31, $this->groupIndex);
+        return $this->readRowDimension($rowId, $this->groupIndex);
     }
 
     public function find($ipStr)
@@ -1246,6 +1253,34 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
         return $this->findFieldsParsed($v4, $v6, $fieldNames);
     }
 
+    /** 字段名 → 文件内下标（归一化匹配）；未知字段返回 -1。 */
+    public function fieldIndex(string $name): int
+    {
+        if ($name === '') return -1;
+        $key = GeoInfo::normalizeKey($name);
+        foreach ($this->fieldNames as $i => $n) {
+            if (GeoInfo::normalizeKey((string)$n) === $key) return (int)$i;
+        }
+        return -1;
+    }
+
+    /**
+     * 单字段直出：命中解码缓存时直接读缓存 GeoInfo（不再构造新对象）。
+     * 未知字段 / 未命中 / 非法 IP 返回 null；字段名归一化规则与 get() 一致。
+     */
+    public function findField(string $ipStr, string $fieldName): ?string
+    {
+        if ($this->closed || $ipStr === '') return null;
+        if ($this->fieldIndex($fieldName) < 0) return null;
+        $result = self::fastParseIp($ipStr);
+        if ($result === null) return null;
+        list($v4, $v6) = $result;
+        $entryId = $this->entryIdParsed($v4, $v6);
+        if ($entryId === 0) return null;
+        $info = $this->resolveGeo($entryId, $this->groupIndex);
+        return $info === null ? null : $info->get($fieldName);
+    }
+
     // ------------------------------------------------------------------
     // 低级行号 API（契约 §5）
     // ------------------------------------------------------------------
@@ -1306,38 +1341,82 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
     // 批量 / 流式 API（契约 §5）
     // ------------------------------------------------------------------
 
+    /**
+     * 批量查询：连续同 rowId（同一 /24 的相邻 IP）直接复用上一条结果，
+     * 跳过 IPRow 读取、选维与解码缓存探查；三态语义不变。
+     */
     public function findBatch(array $ips): array
     {
         $out = [];
+        $lastRow = 0;
+        $lastInfo = null;
         foreach ($ips as $ip) {
             $s = (string)$ip;
+            $parsed = self::fastParseIp($s);
+            if ($parsed === null) {
+                $lastRow = 0;
+                $lastInfo = null;
+                $out[] = new BatchResult($s, null,
+                    new QzdbException('Invalid IP: ' . $s, self::ERROR_INVALID_PARAM));
+                continue;
+            }
             try {
-                $parsed = self::fastParseIp($s);
-                if ($parsed === null) {
-                    throw new QzdbException('Invalid IP: ' . $s, self::ERROR_INVALID_PARAM);
-                }
                 list($v4, $v6) = $parsed;
-                $out[] = new BatchResult($s, $this->findParsed($v4, $v6), null);
+                $rowId = $this->rowIdParsed($v4, $v6);
+                if ($rowId !== 0 && $rowId === $lastRow) {
+                    $info = $lastInfo;
+                } else {
+                    $info = $rowId === 0 ? null : $this->resolveRowId($rowId, $this->groupIndex);
+                    $lastRow = $rowId;
+                    $lastInfo = $info;
+                }
+                $out[] = new BatchResult($s, $info, null);
             } catch (QzdbException $e) {
+                $lastRow = 0;
+                $lastInfo = null;
                 $out[] = new BatchResult($s, null, $e);
             }
         }
         return $out;
     }
 
+    /** 批量字段投影：同一 fields 过滤下，连续同 entryId 整体复用。 */
     public function findBatchFields(array $ips, $fields): array
     {
         $out = [];
+        $lastEntry = 0;
+        $lastInfo = null;
+        $fields = ($fields === null || (is_array($fields) && count($fields) === 0)) ? null : $fields;
         foreach ($ips as $ip) {
             $s = (string)$ip;
+            $parsed = self::fastParseIp($s);
+            if ($parsed === null) {
+                $lastEntry = 0;
+                $lastInfo = null;
+                $out[] = new BatchResult($s, null,
+                    new QzdbException('Invalid IP: ' . $s, self::ERROR_INVALID_PARAM));
+                continue;
+            }
             try {
-                $parsed = self::fastParseIp($s);
-                if ($parsed === null) {
-                    throw new QzdbException('Invalid IP: ' . $s, self::ERROR_INVALID_PARAM);
-                }
                 list($v4, $v6) = $parsed;
-                $out[] = new BatchResult($s, $this->findFieldsParsed($v4, $v6, $fields), null);
+                $entryId = $this->entryIdParsed($v4, $v6);
+                if ($entryId !== 0 && $entryId === $lastEntry) {
+                    $info = $lastInfo;
+                } else {
+                    if ($entryId === 0) {
+                        $info = null;
+                    } elseif ($fields === null) {
+                        $info = $this->resolveGeo($entryId, $this->groupIndex);
+                    } else {
+                        $info = $this->resolveFields($entryId, $this->groupIndex, $fields);
+                    }
+                    $lastEntry = $entryId;
+                    $lastInfo = $info;
+                }
+                $out[] = new BatchResult($s, $info, null);
             } catch (QzdbException $e) {
+                $lastEntry = 0;
+                $lastInfo = null;
                 $out[] = new BatchResult($s, null, $e);
             }
         }
@@ -1637,12 +1716,17 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
         $schemaFldCounts = $this->parseGroupSchema($len, $actualGroups);
 
         for ($g = 0; $g < $actualGroups; $g++) {
+            if ($this->offGroupSchema > 0 && $schemaFldCounts[$g] < 0) {
+                throw new QzdbException(
+                    "GROUP_SCHEMA is missing group {$g}",
+                    self::ERROR_CORRUPTED
+                );
+            }
             if ($schemaFldCounts[$g] >= 0 && $schemaFldCounts[$g] !== $this->groupFieldCounts[$g]) {
-                $this->groupStrides[$g] = 0;
-                $this->groupFieldWidths[$g] = null;
-                $this->groupFieldOffsets[$g] = null;
-                $this->groupFieldNative[$g] = null;
-                $this->groupFieldNativeType[$g] = null;
+                throw new QzdbException(
+                    "GROUP_SCHEMA group {$g} fieldCount {$schemaFldCounts[$g]} != metadata fieldCount {$this->groupFieldCounts[$g]}",
+                    self::ERROR_CORRUPTED
+                );
             }
             $fc = $this->groupFieldCounts[$g];
             if ($this->groupStrides[$g] === 0) $this->groupStrides[$g] = $fc * $this->poolIdxSize;
@@ -1668,18 +1752,34 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
             return $schemaFldCounts;
         }
         $sp = $this->offGroupSchema;
+        if ($sp + 2 > $len) {
+            throw new QzdbException('GROUP_SCHEMA header is out of bounds', self::ERROR_CORRUPTED);
+        }
         $gsGroupCount = $this->safeReadU16($sp);
         $sp += 2;
+        if ($gsGroupCount < $actualGroups) {
+            throw new QzdbException(
+                "GROUP_SCHEMA covers {$gsGroupCount} groups, metadata declares {$actualGroups}",
+                self::ERROR_CORRUPTED
+            );
+        }
         $maxGsGroups = min($gsGroupCount, $actualGroups);
         for ($gi = 0; $gi < $maxGsGroups; $gi++) {
-            if (16 > $len - $sp) break;
+            if (16 > $len - $sp) {
+                throw new QzdbException('GROUP_SCHEMA is truncated', self::ERROR_CORRUPTED);
+            }
             $this->groupIds[$gi] = $this->safeReadU16($sp);
             $sp += 2;
             $fldCount = $this->safeReadU16($sp);
             $sp += 6; // fldCount(2) + entryCount(4)
             $stride = $this->safeReadU32($sp);
             $sp += 8; // stride(4) + flags(4)
-            if ($fldCount * 12 > $len - $sp) break;
+            if ($fldCount < 1 || $fldCount * 12 > $len - $sp) {
+                throw new QzdbException(
+                    "Invalid GROUP_SCHEMA field count for group {$gi}: {$fldCount}",
+                    self::ERROR_CORRUPTED
+                );
+            }
             $schemaFldCounts[$gi] = $fldCount;
 
             if ($stride < 1 || $stride > 4096) {
@@ -1923,8 +2023,8 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
     private function ensurePoolsLoaded(): void
     {
         if ($this->poolsLoaded) return;
-        $this->poolsLoaded = true;
-
+        // 注意：成功解析完成后才置位。解析中途抛错若先置 true，后续查询会
+        // 看到 poolsLoaded=true 而使用半成品描述表，静默返回空串（fail-open）。
         $groupCount = count($this->groupFieldCounts);
         $this->groupPoolDescs = array_fill(0, $groupCount, []);
 
@@ -1944,34 +2044,57 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
                     continue;
                 }
                 if ($poolCursor + 4 > $poolEnd) {
-                    $groupDescs[] = null;
-                    continue;
+                    throw new QzdbException(
+                        "String pool {$g}/{$f} header exceeds POOLS section",
+                        self::ERROR_CORRUPTED
+                    );
                 }
                 $count = $this->safeReadU32($poolCursor);
                 $poolCursor += 4;
                 if ($this->offRowSchema > 0) {
                     $poolCursor += 4;
                 }
-                if ($count === 0 || $count > self::MAX_POOL_COUNT) {
+                if ($count > self::MAX_POOL_COUNT) {
+                    throw new QzdbException(
+                        "String pool {$g}/{$f} count {$count} exceeds limit",
+                        self::ERROR_CORRUPTED
+                    );
+                }
+                if ($count === 0) {
                     $groupDescs[] = null;
                     continue;
                 }
                 // (count + 1) 项偏移表必须整体落在 POOLS section 内：count 直接来自磁盘，
                 // 不校验则伪造池头会把游标推出文件末尾。
                 if ($poolCursor > $poolEnd || ($count + 1) * 4 > $poolEnd - $poolCursor) {
-                    $groupDescs[] = null;
-                    continue;
+                    throw new QzdbException(
+                        "String pool {$g}/{$f} offset table exceeds POOLS section",
+                        self::ERROR_CORRUPTED
+                    );
                 }
                 $offsetTableBase = $poolCursor;
                 $poolCursor += ($count + 1) * 4;
                 $dataBase = $poolCursor;
-                // 末项 = 字符串区总字节数，必须落在剩余空间内（否则该池整体降级）。
+                // 末项 = 字符串区总字节数，必须落在剩余空间内。
                 $totalLen = $this->safeReadU32($offsetTableBase + $count * 4);
                 $avail = $poolEnd - $dataBase;
                 if ($totalLen > $avail) {
-                    $poolCursor = $dataBase;
-                    $groupDescs[] = null;
-                    continue;
+                    throw new QzdbException(
+                        "String pool {$g}/{$f} tail {$totalLen} exceeds available {$avail}",
+                        self::ERROR_CORRUPTED
+                    );
+                }
+                // 加载期强制校验偏移表非递减且不越过 tail，禁止查询期静默降级为空串。
+                $prev = 0;
+                for ($oi = 0; $oi <= $count; $oi++) {
+                    $ov = $this->safeReadU32($offsetTableBase + $oi * 4);
+                    if ($ov < $prev || $ov > $totalLen) {
+                        throw new QzdbException(
+                            "String pool {$g}/{$f} invalid offset[{$oi}]={$ov} (prev={$prev}, tail={$totalLen})",
+                            self::ERROR_CORRUPTED
+                        );
+                    }
+                    $prev = $ov;
                 }
                 $poolCursor = $dataBase + $totalLen;
                 // 偏移表留在数据库字节里按需读 8 字节（start/end），不展开成 PHP 数组：
@@ -1988,6 +2111,7 @@ const MAX_TRIE_WALK_STEPS_V6 = 128 + 8;  // IPv6 walk cap = max(128+8,40) = 136
             }
             $this->groupPoolDescs[$g] = $groupDescs;
         }
+        $this->poolsLoaded = true;
     }
 
     private function poolString($g, $f, $idx): string

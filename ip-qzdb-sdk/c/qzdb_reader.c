@@ -37,6 +37,14 @@
 #endif
 #endif
 
+/* IPv4 L2 表 auto 模式的默认内存预算（块数，1 块 = 256 * 4 B = 1 KB）。
+ * 3072 块 ≈ 3 MB，可放进多数服务器核内 L3；全球大库（实测 32698 块 ≈ 32 MB）
+ * 在离散流量下反而因超出 L3 增加缓存失效，故 auto 模式回退纯 1-bit Trie。
+ * 可用 -DQZDB_V4_L2_MAX_BLOCKS=N 覆盖，或用 qzdb_set_v4_l2(ctx, 1) 强制开启。 */
+#ifndef QZDB_V4_L2_MAX_BLOCKS
+#define QZDB_V4_L2_MAX_BLOCKS 3072u
+#endif
+
 /* ========================================================================
  * Error messages
  * ======================================================================== */
@@ -665,8 +673,8 @@ static int single_version_token(const char* list, char* out, size_t out_size) {
 /* 热路径子节点读取：init 已验证节点段整体在界内（off + count*size <= data_size），
  * 入口的 node_idx < node_count 检查保证本次读取落在段内，因此直读基址指针，
  * 省去 safe_read_* 每步 2-3 条比较/分支。损坏链仍被 node_idx 检查 fail-closed。 */
-static uint32_t get_v4_child(const qzdb_reader_t* ctx, uint32_t node_idx, uint32_t bit) {
-    if (node_idx >= ctx->v4_node_count) return 0;
+static inline uint32_t get_v4_child(const qzdb_reader_t* ctx, uint32_t node_idx, uint32_t bit) {
+    if (QZDB_UNLIKELY(node_idx >= ctx->v4_node_count)) return 0;
     uint32_t val;
     if (ctx->v4_node_24) {
         /* 24 位紧凑节点：left = [0,3)，right = [3,6) */
@@ -683,8 +691,8 @@ static uint32_t get_v4_child(const qzdb_reader_t* ctx, uint32_t node_idx, uint32
     }
 }
 
-static uint32_t get_v6_child(const qzdb_reader_t* ctx, uint32_t node_idx, uint32_t bit) {
-    if (node_idx >= ctx->v6_node_count) return 0;
+static inline uint32_t get_v6_child(const qzdb_reader_t* ctx, uint32_t node_idx, uint32_t bit) {
+    if (QZDB_UNLIKELY(node_idx >= ctx->v6_node_count)) return 0;
     uint32_t val;
     if (ctx->v6_node_24) {
         const uint8_t* p = ctx->v6_nodes_base + (size_t)node_idx * 6 + (bit ? 3u : 0u);
@@ -710,6 +718,7 @@ static void build_v4_l2_table(qzdb_reader_t* ctx) {
     ctx->v4_l1 = NULL;
     ctx->v4_l2 = NULL;
     ctx->v4_l2_blocks = 0;
+    if (ctx->v4_l2_mode == 2) return;
     if (!ctx->has_v4 || ctx->off_v4_jump == 0 || ctx->v4_node_count == 0) return;
     if (ctx->off_v4_jump > ctx->data_size || (uint64_t)65536 * 4 > ctx->data_size - ctx->off_v4_jump) return;
 
@@ -719,7 +728,15 @@ static void build_v4_l2_table(qzdb_reader_t* ctx) {
     l2_ht_entry_t* ht = (l2_ht_entry_t*)calloc(HT_CAP, sizeof(l2_ht_entry_t));
     if (!ht) return;
 
-    size_t max_blocks = (ctx->data_size / 256u); /* 4 * data_size / 1024 */
+    /* 预算：force-on 走 64 MB 硬上界；auto 模式再收紧到 QZDB_V4_L2_MAX_BLOCKS，
+     * 防止全球大库的 L2 表挤占 L3 反而拖慢离散随机查询。 */
+    size_t max_blocks;
+    if (ctx->v4_l2_mode == 1) {
+        max_blocks = 65536u;
+    } else {
+        max_blocks = (ctx->data_size / 256u); /* 4 * data_size / 1024 */
+        if (max_blocks > QZDB_V4_L2_MAX_BLOCKS) max_blocks = QZDB_V4_L2_MAX_BLOCKS;
+    }
     if (max_blocks < 1024u) max_blocks = 1024u;
     if (max_blocks > 65536u) max_blocks = 65536u;
 
@@ -785,6 +802,32 @@ static void build_v4_l2_table(qzdb_reader_t* ctx) {
     ctx->v4_l2_blocks = unique_blocks;
 }
 
+/* 释放 L2 表（幂等）。qzdb_free / reload / qzdb_set_v4_l2 共用。 */
+static void free_v4_l2_table(qzdb_reader_t* ctx) {
+    free(ctx->v4_l1);
+    free(ctx->v4_l2);
+    ctx->v4_l1 = NULL;
+    ctx->v4_l2 = NULL;
+    ctx->v4_l2_blocks = 0;
+}
+
+int qzdb_set_v4_l2(qzdb_reader_t* ctx, int mode) {
+    if (!ctx || mode < 0 || mode > 2) return QZDB_ERR_INVALID_PARAM;
+    /* 契约：调用方保证此刻无并发查询（与 qzdb_set_group_index 同类）。 */
+    free_v4_l2_table(ctx);
+    ctx->v4_l2_mode = mode;
+    build_v4_l2_table(ctx);
+    return QZDB_OK;
+}
+
+size_t qzdb_get_v4_l2_bytes(const qzdb_reader_t* ctx) {
+    if (!ctx) return 0;
+    size_t bytes = 0;
+    if (ctx->v4_l1) bytes += 65536u * sizeof(uint32_t);
+    if (ctx->v4_l2) bytes += (size_t)ctx->v4_l2_blocks * 256u * sizeof(uint32_t);
+    return bytes;
+}
+
 static uint32_t trie_walk_v4(const qzdb_reader_t* ctx, uint32_t ip_int) {
     if (ctx->v4_l1) {
         uint32_t e1 = ctx->v4_l1[(ip_int >> 16) & 0xFFFFu];
@@ -803,22 +846,38 @@ static uint32_t trie_walk_v4(const qzdb_reader_t* ctx, uint32_t ip_int) {
         }
         return 0;
     }
-    uint32_t hi16 = (ip_int >> 16) & 0xFFFF;
-    uint32_t ptr;
-    if (safe_read_u32(ctx->data, ctx->data_size, ctx->off_v4_jump + hi16 * 4, &ptr) != QZDB_OK) return 0;
+    if (QZDB_UNLIKELY(!ctx->has_v4 || ctx->off_v4_jump == 0 || !ctx->v4_nodes_base)) return 0;
+    uint32_t hi16 = (ip_int >> 16) & 0xFFFFu;
+    uint32_t ptr = READ_LE32(ctx->data + ctx->off_v4_jump + (size_t)hi16 * 4);
     if (ptr == 0) return 0;
     if (ptr & QZDB_SENTINEL) return ptr & QZDB_SENTINEL_MASK_31;
     uint32_t idx = ptr;
-    uint32_t suffix = (ip_int & 0xFFFF) << 16;
+    uint32_t suffix = (ip_int & 0xFFFFu) << 16;
     uint32_t steps = 0;
-    while (1) {
-        if (QZDB_UNLIKELY(++steps >= QZDB_MAX_TRIE_WALK_STEPS_V4)) return 0;
-        uint32_t bit = (suffix >> 31) & 1;
-        uint32_t child = get_v4_child(ctx, idx, bit);
-        if (QZDB_UNLIKELY(child == 0)) return 0;
-        if (child & QZDB_SENTINEL) return child & QZDB_SENTINEL_MASK_31;
-        idx = child;
-        suffix <<= 1;
+    const uint8_t* base = ctx->v4_nodes_base;
+    const uint32_t ncnt = ctx->v4_node_count;
+    if (ctx->v4_node_24) {
+        while (1) {
+            if (QZDB_UNLIKELY(++steps >= QZDB_MAX_TRIE_WALK_STEPS_V4 || idx >= ncnt)) return 0;
+            uint32_t bit = (suffix >> 31) & 1u;
+            const uint8_t* p = base + (size_t)idx * 6 + (bit ? 3u : 0u);
+            uint32_t val = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+            if (QZDB_UNLIKELY(val == 0)) return 0;
+            if (val & 0x800000u) return val & 0x7FFFFFu;
+            idx = val;
+            suffix <<= 1;
+        }
+    } else {
+        while (1) {
+            if (QZDB_UNLIKELY(++steps >= QZDB_MAX_TRIE_WALK_STEPS_V4 || idx >= ncnt)) return 0;
+            uint32_t bit = (suffix >> 31) & 1u;
+            const uint8_t* p = base + (size_t)idx * 8 + (size_t)bit * 4;
+            uint32_t val = READ_LE32(p);
+            if (QZDB_UNLIKELY(val == 0)) return 0;
+            if (val & QZDB_SENTINEL) return val & QZDB_SENTINEL_MASK_31;
+            idx = val;
+            suffix <<= 1;
+        }
     }
 }
 
@@ -2255,7 +2314,10 @@ static int ensure_pools_loaded(qzdb_reader_t* ctx) {
             for (uint32_t s = 0; s < count; s++) {
                 uint32_t start = offsets[s];
                 uint32_t end = offsets[s+1];
-                if (start < prev_end || end < start || end > tail) continue;
+                if (start < prev_end || end < start || end > tail) {
+                    result = QZDB_ERR_CORRUPTED;
+                    break;
+                }
                 prev_end = end;
                 size_t add = (size_t)(end - start) + 1;
                 if (add > SIZE_MAX - arena_need) {
@@ -2425,7 +2487,7 @@ static int parse_groups_and_schema(qzdb_reader_t* ctx) {
             ctx->group_ids[gi] = READ_LE16(d + sp); sp += 2;
             int fld_count = READ_LE16(d + sp); sp += 6;
             uint32_t stride_u = READ_LE32(d + sp); sp += 8;
-            if (fld_count < 0 || fld_count > QZDB_MAX_FIELDS ||
+            if (fld_count < 1 || fld_count > QZDB_MAX_FIELDS ||
                 (uint64_t)fld_count * 12 > ctx->data_size - sp) return QZDB_ERR_CORRUPTED;
             if (stride_u < 1u || stride_u > 4096u) return QZDB_ERR_CORRUPTED;
             schema_fld_count[gi] = fld_count;
@@ -2453,14 +2515,8 @@ static int parse_groups_and_schema(qzdb_reader_t* ctx) {
     for (int g = 0; g < ctx->actual_groups; g++) {
         int fc = ctx->group_field_counts[g];
         if (fc <= 0 || fc > QZDB_MAX_FIELDS) return QZDB_ERR_CORRUPTED;
-        if (schema_fld_count[g] >= 0 && schema_fld_count[g] != fc) {
-            free(ctx->group_field_widths[g]);       ctx->group_field_widths[g] = NULL;
-            free(ctx->group_field_offsets[g]);      ctx->group_field_offsets[g] = NULL;
-            free(ctx->group_field_native[g]);       ctx->group_field_native[g] = NULL;
-            free(ctx->group_field_native_type[g]);  ctx->group_field_native_type[g] = NULL;
-            free(ctx->group_pool_section_ids[g]);   ctx->group_pool_section_ids[g] = NULL;
-            ctx->group_strides[g] = 0;
-        }
+        if (ctx->off_group_schema > 0 && schema_fld_count[g] < 0) return QZDB_ERR_CORRUPTED;
+        if (schema_fld_count[g] >= 0 && schema_fld_count[g] != fc) return QZDB_ERR_CORRUPTED;
         if (ctx->group_strides[g] <= 0) ctx->group_strides[g] = fc * ctx->pool_idx_size;
         if (!ctx->group_field_widths[g]) {
             ctx->group_field_widths[g] = malloc((size_t)fc * sizeof(int));
@@ -2849,9 +2905,7 @@ int qzdb_init_buffer_borrowed(qzdb_reader_t* ctx, const uint8_t* buf, size_t len
  * apply_group_meta）时由本函数收尾，调用方只负责 data 的 free/munmap。 */
 static void free_heap_state(qzdb_reader_t* ctx) {
     if (!ctx) return;
-    free(ctx->v4_l1); ctx->v4_l1 = NULL;
-    free(ctx->v4_l2); ctx->v4_l2 = NULL;
-    ctx->v4_l2_blocks = 0;
+    free_v4_l2_table(ctx);
     if (ctx->numeric_locale) {
         freelocale((locale_t)ctx->numeric_locale);
         ctx->numeric_locale = NULL;
@@ -3107,6 +3161,7 @@ int qzdb_reload_buffer(qzdb_reader_t* ctx, const uint8_t* buf, size_t len) {
     if (!ctx || !buf || len == 0 || ctx->group_index < 0 ||
         ctx->group_index >= ctx->actual_groups) return QZDB_ERR_INVALID_PARAM;
     int group_index = ctx->group_index;
+    int l2_mode = ctx->v4_l2_mode;
     qzdb_reader_t new_ctx;
     memset(&new_ctx, 0, sizeof(new_ctx));
     int rc = qzdb_init_buffer(&new_ctx, buf, len, 1);
@@ -3114,6 +3169,7 @@ int qzdb_reload_buffer(qzdb_reader_t* ctx, const uint8_t* buf, size_t len) {
         qzdb_free(&new_ctx);
         return rc;
     }
+    if (l2_mode != new_ctx.v4_l2_mode) (void)qzdb_set_v4_l2(&new_ctx, l2_mode);
     rc = bind_reload_group(&new_ctx, group_index);
     if (rc != QZDB_OK) {
         qzdb_free(&new_ctx);
@@ -3128,6 +3184,7 @@ int qzdb_reload(qzdb_reader_t* ctx, const char* db_path) {
     if (!ctx || !db_path || ctx->group_index < 0 ||
         ctx->group_index >= ctx->actual_groups) return QZDB_ERR_INVALID_PARAM;
     int group_index = ctx->group_index;
+    int l2_mode = ctx->v4_l2_mode;
     qzdb_reader_t new_ctx;
     memset(&new_ctx, 0, sizeof(new_ctx));
     int result = qzdb_init(&new_ctx, db_path);
@@ -3135,6 +3192,7 @@ int qzdb_reload(qzdb_reader_t* ctx, const char* db_path) {
         qzdb_free(&new_ctx);
         return result;
     }
+    if (l2_mode != new_ctx.v4_l2_mode) (void)qzdb_set_v4_l2(&new_ctx, l2_mode);
     result = bind_reload_group(&new_ctx, group_index);
     if (result != QZDB_OK) {
         qzdb_free(&new_ctx);
@@ -3223,6 +3281,12 @@ int qzdb_find_batch(qzdb_reader_t* ctx, const char** ips, int count, qzdb_batch_
     reader_pin(ctx);
     int gi = ctx->group_index;
     const uint32_t* l1 = ctx->v4_l1;
+    /* 连续同 rowId 快路：日志/WAF/CDN 流量按 /24 聚集，相邻 IP 常共享同一
+     * IPRow。缓存命中（values_mask==0，全部为借用的池内字符串）时直接复用上一条
+     * 结果，跳过 IPRow 读取 + 选维 + 缓存哈希探查，零额外内存。 */
+    uint32_t last_rid = 0;
+    int last_ok = 0, last_cnt = 0;
+    char* last_values[QZDB_MAX_FIELDS];
     for (int base = 0; base < count; base += 8) {
         int chunk = (count - base < 8) ? (count - base) : 8;
         parse_result_t parsed[8];
@@ -3243,16 +3307,33 @@ int qzdb_find_batch(qzdb_reader_t* ctx, const char** ips, int count, qzdb_batch_
                 results[idx].error_code = QZDB_ERR_INVALID_PARAM;
                 continue;
             }
+            uint32_t rid;
             if (parsed[k].is_v4) {
                 if (!ctx->has_v4) { results[idx].error_code = QZDB_ERR_NOT_FOUND; continue; }
-                uint32_t rid = trie_walk_v4(ctx, parsed[k].v4);
-                results[idx].error_code = (rid == 0) ? QZDB_ERR_NOT_FOUND
-                                                     : resolve_row_id_cached(ctx, rid, gi, &results[idx].info);
+                rid = trie_walk_v4(ctx, parsed[k].v4);
             } else {
                 if (!ctx->has_v6) { results[idx].error_code = QZDB_ERR_NOT_FOUND; continue; }
-                uint32_t rid = trie_walk_v6(ctx, parsed[k].v6);
-                results[idx].error_code = (rid == 0) ? QZDB_ERR_NOT_FOUND
-                                                     : resolve_row_id_cached(ctx, rid, gi, &results[idx].info);
+                rid = trie_walk_v6(ctx, parsed[k].v6);
+            }
+            if (rid == 0) {
+                last_rid = 0;
+                last_ok = 0;
+                results[idx].error_code = QZDB_ERR_NOT_FOUND;
+                continue;
+            }
+            if (rid == last_rid && last_ok) {
+                geo_info_set_full(&results[idx].info, last_cnt);
+                for (int f = 0; f < last_cnt; f++) results[idx].info.values[f] = last_values[f];
+                results[idx].error_code = QZDB_OK;
+                continue;
+            }
+            if (rid != last_rid) { last_rid = rid; last_ok = 0; }
+            results[idx].error_code = resolve_row_id_cached(ctx, rid, gi, &results[idx].info);
+            if (results[idx].error_code == QZDB_OK && results[idx].info.values_mask == 0) {
+                last_ok = 1;
+                last_cnt = results[idx].info.value_count;
+                if (last_cnt > QZDB_MAX_FIELDS) last_cnt = QZDB_MAX_FIELDS;
+                for (int f = 0; f < last_cnt; f++) last_values[f] = results[idx].info.values[f];
             }
         }
     }
