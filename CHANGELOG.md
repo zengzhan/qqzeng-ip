@@ -19,7 +19,11 @@
 
 ## [Unreleased] - 工程审查修复（未发版）
 
+### Added
+- **全语言 SDK（2026-12-04）**: 新增单字段直查与零分配视图 API——Rust `find_field` / `contains_*`、Go `FindView` / `FindInto`、Java `findField` / `contains*`、C# `FindField` / `Contains*`、C `qzdb_find_field` / `qzdb_contains_*`、Python/Node.js/PHP 对应字段直查与前缀判定接口；C SDK 补充 L2 内存预算回归校验。
+
 ### Fixed
+- **全语言 SDK（2026-12-02）**: 全面加固 Fail-Closed Schema 校验与恶意畸形载荷（hostile vectors）边界防御，拒绝 `ROW_SCHEMA`/`GROUP_SCHEMA` 越界、空组、非单调字符串池偏移与非法节点索引，严禁静默回退默认布局。
 - **Go SDK**: 修复 `Reload()` 与 `Close()` 并发时快照复活竞态：Close 后槽位改用哨兵标记（不再回写 nil），发布路径改为 CAS——关闭后 Reload 发布必然失败并显式释放新快照的 mmap；新增确定性屏障回归测试与锤击测试（`TestReloadAfterCloseDoesNotResurrect` / `TestCloseVsReloadHammer`，-race 下运行）。查询路径仍为单次原子 Load，无锁无变。
 - **Python SDK / Node.js SDK**: IP 解析记忆表由「满载整体清空」改为两代有界轮换（generational FIFO）：当前代满 8K 条整体轮换为上代（O(1) 引用交换），上代命中且当前代有余位时才晋升——**绝不在上代命中时触发整代轮换**（否则 A/B 两组各 8K 高频 IP 交替访问会全灭，A/B 交替命中率 0% → 66.7%）；峰值内存不变（两代合计 16K 条）；Python 另对齐 Node.js：非法解析结果不再入缓存，杜绝负缓存污染。热路径命中开销零增加。
 - **Rust SDK**: 线程本地 GeoInfo 缓存表由整表预分配（≈2MB/线程）改为行体按需懒分配（基础表 128KB/线程，触及的行才分配 128B）：内存 ∝ 实际工作集而非线程数，热点负载下 64 线程不再放大到 ~128MB；行索引与命中行为不变。

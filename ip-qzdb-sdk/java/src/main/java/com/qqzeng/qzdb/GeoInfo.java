@@ -303,7 +303,14 @@ public final class GeoInfo {
      * （SDK 规范 §6.2：手写序列化，不经反射式序列化框架）。
      */
     public String toJson() {
-        StringBuilder sb = new StringBuilder(256);
+        int est = 2;
+        for (int i = 0; i < fieldNames.length; i++) {
+            String name = fieldNames[i];
+            if (name == null) continue;
+            String val = (i < values.length) ? values[i] : null;
+            est += name.length() + (val != null ? val.length() : 4) + 6;
+        }
+        StringBuilder sb = new StringBuilder(est);
         sb.append('{');
         boolean first = true;
         for (int i = 0; i < fieldNames.length; i++) {
@@ -316,7 +323,9 @@ public final class GeoInfo {
             }
             first = false;
 
-            sb.append('"').append(escapeJson(name)).append("\":");
+            sb.append('"');
+            appendEscapedJson(sb, name);
+            sb.append("\":");
             boolean numeric = i < numericFlags.length && numericFlags[i];
             if (val == null || val.isEmpty()) {
                 sb.append(numeric ? "null" : "\"\"");
@@ -327,7 +336,9 @@ public final class GeoInfo {
                     sb.append("null");
                 }
             } else {
-                sb.append('"').append(escapeJson(val)).append('"');
+                sb.append('"');
+                appendEscapedJson(sb, val);
+                sb.append('"');
             }
         }
         sb.append('}');
@@ -356,10 +367,29 @@ public final class GeoInfo {
         return digit;
     }
 
-    private static String escapeJson(String s) {
-        if (s == null) return "";
-        StringBuilder sb = new StringBuilder(s.length() + 8);
-        for (int i = 0; i < s.length(); i++) {
+    /**
+     * JSON 字符串转义直写：无特殊字符（'"' / '\\' / 控制字符）时直接追加原串，
+     * 避免为每个字段分配临时 StringBuilder 与 String。
+     */
+    private static void appendEscapedJson(StringBuilder sb, String s) {
+        if (s == null || s.isEmpty()) return;
+        int n = s.length();
+        int firstSpecial = -1;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\' || c < 0x20) {
+                firstSpecial = i;
+                break;
+            }
+        }
+        if (firstSpecial < 0) {
+            sb.append(s);
+            return;
+        }
+        if (firstSpecial > 0) {
+            sb.append(s, 0, firstSpecial);
+        }
+        for (int i = firstSpecial; i < n; i++) {
             char c = s.charAt(i);
             switch (c) {
                 case '"' -> sb.append("\\\"");
@@ -371,9 +401,7 @@ public final class GeoInfo {
                 case '\t' -> sb.append("\\t");
                 default -> {
                     if (c < 0x20) {
-                        sb.append('\\').append('u')
-                                .append(HEX_CHARS[(c >> 12) & 0xF])
-                                .append(HEX_CHARS[(c >> 8) & 0xF])
+                        sb.append("\\u00")
                                 .append(HEX_CHARS[(c >> 4) & 0xF])
                                 .append(HEX_CHARS[c & 0xF]);
                     } else {
@@ -382,7 +410,6 @@ public final class GeoInfo {
                 }
             }
         }
-        return sb.toString();
     }
 
     // =========================================================================

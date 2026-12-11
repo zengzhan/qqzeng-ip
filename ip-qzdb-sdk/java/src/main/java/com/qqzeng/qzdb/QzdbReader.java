@@ -14,7 +14,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.stream.Stream;
@@ -176,23 +177,62 @@ public final class QzdbReader implements AutoCloseable {
          */
         final boolean mapped;
         /**
-         * 引用计数（初始为 1，归 activeSnapshot 所有；每次并发查询 +1，退出 -1）。
-         * 归零时才真正执行 unmapIfMapped()，彻底杜绝 JDK 17-21 SIGSEGV 与 JDK 25+ IllegalStateException。
+         * 分条引用计数 + 延迟判零标志：彻底消除 16+ 线程共享单例时的单核 CAS 写争用。
+         * <p>
+         * 安全性：每个线程通过不可变的 {@code Thread.hashCode()} 固定映射到同一条槽位，
+         * 同线程的 {@link #tryPin()} 与 {@link #releasePin()} 必命中同一 {@code AtomicIntegerArray} 元素，
+         * 因此每条槽位严格线性化（规避了 {@code LongAdder} 跨槽增量/减量导致的 {@code sum()} 瞬时归零竞态）。
+         * <p>
+         * 正常热路径 {@link #unmapPending} 为 {@code false}，{@link #releasePin()} 仅做一次无争用原子自减；
+         * 仅在快照被 {@link #retire()} 标记退休后才检查全槽位是否归零并由最后一个退出的线程执行 {@link #unmapIfMapped()}。
          */
-        private final AtomicInteger pinCount = new AtomicInteger(1);
+        private static final int PIN_STRIPE_COUNT = 64;
+        private static final int PIN_STRIPE_MASK = PIN_STRIPE_COUNT - 1;
+        private static final int PIN_STRIPE_STRIDE = 32; // 32 ints = 128B/stripe，避免 64B/128B 缓存行伪共享
+        private final AtomicIntegerArray pinStripes;
+        private volatile boolean unmapPending;
+        private final AtomicBoolean unmapped = new AtomicBoolean(false);
+
+        private static int pinStripeSlot() {
+            int h = Thread.currentThread().hashCode();
+            return ((h ^ (h >>> 16)) & PIN_STRIPE_MASK) * PIN_STRIPE_STRIDE;
+        }
 
         boolean tryPin() {
             if (!mapped) return true;
-            while (true) {
-                int c = pinCount.get();
-                if (c <= 0) return false;
-                if (pinCount.compareAndSet(c, c + 1)) return true;
+            if (unmapPending) return false;
+            int slot = pinStripeSlot();
+            pinStripes.getAndIncrement(slot);
+            if (unmapPending) {
+                pinStripes.getAndDecrement(slot);
+                tryUnmapIfQuiescent();
+                return false;
             }
+            return true;
         }
 
         void releasePin() {
             if (!mapped) return;
-            if (pinCount.decrementAndGet() == 0) {
+            pinStripes.getAndDecrement(pinStripeSlot());
+            if (unmapPending) {
+                tryUnmapIfQuiescent();
+            }
+        }
+
+        void retire() {
+            if (!mapped) return;
+            unmapPending = true;
+            tryUnmapIfQuiescent();
+        }
+
+        private void tryUnmapIfQuiescent() {
+            if (unmapped.get()) return;
+            for (int i = 0; i < PIN_STRIPE_COUNT; i++) {
+                if (pinStripes.get(i * PIN_STRIPE_STRIDE) != 0) {
+                    return;
+                }
+            }
+            if (unmapped.compareAndSet(false, true)) {
                 unmapIfMapped();
             }
         }
@@ -312,6 +352,7 @@ public final class QzdbReader implements AutoCloseable {
             this.groupIndex = groupIndex;
             this.source = source;
             this.mapped = (source != null);
+            this.pinStripes = this.mapped ? new AtomicIntegerArray(PIN_STRIPE_COUNT * PIN_STRIPE_STRIDE) : null;
 
             parseHeader();
             parseSectionBounds();
@@ -952,31 +993,64 @@ public final class QzdbReader implements AutoCloseable {
 
         /**
          * 按 entryId 解包一行 GeoEntry。fieldFilter 为 null 时返回全字段（共享快照级归一化索引，零额外哈希构建）。
-         * 全字段结果经 per-snapshot 无锁缓存复用；字段投影从缓存的全字段结果直接提取，不重新访问字符串池。
+         * <p>
+         * 全字段结果经 per-snapshot 无锁缓存复用；字段投影命中缓存时直接提取，未命中时仅解码所请求的字段，
+         * 避免解包全部 25 个字段且不污染全字段缓存。
          */
-        GeoInfo extractGeoInfo(int entryId, String[] fieldFilter) {
+        GeoInfo extractGeoInfo(int entryId, String[] fieldFilter, int[] filterIndices) {
             if (entryId <= 0 || entryId >= groupEntryCounts[groupIndex]) {
                 return null;
             }
 
-            GeoInfo full = decodeFullCached(entryId);
-            if (full == null) {
-                return null;
-            }
             if (fieldFilter == null) {
-                return full;
+                return decodeFullCached(entryId);
             }
 
-            // 字段投影模式（§9.6：未知字段补空串，不抛异常）——从已解码的全字段结果提取
-            // 只读取用，零拷贝；full 可能来自跨线程共享的解码缓存，不得写入。
-            String[] fullValues = full.valuesRaw();
+            GeoInfo full = getCachedFull(entryId);
+            if (full != null) {
+                // 字段投影模式（§9.6：未知字段补空串，不抛异常）——从已缓存的全字段结果提取
+                // 只读取用，零拷贝；full 来自跨线程共享的解码缓存，不得写入。
+                String[] fullValues = full.valuesRaw();
+                String[] values = new String[fieldFilter.length];
+                for (int i = 0; i < fieldFilter.length; i++) {
+                    int origIdx = filterIndices != null ? filterIndices[i] : fieldIndexCore(this, fieldFilter[i]);
+                    values[i] = (origIdx < 0 || origIdx >= fullValues.length) ? "" : fullValues[origIdx];
+                }
+                return new GeoInfo(fieldFilter.clone(), values, null, null, null);
+            }
+
+            return decodeFilteredDirect(entryId, fieldFilter, filterIndices);
+        }
+
+        private GeoInfo getCachedFull(int entryId) {
+            int slot = (entryId & 0x7FFFFFFF) & (GEO_CACHE_CAP - 1);
+            CacheEntry cached = geoCache.get(slot);
+            return (cached != null && cached.entryId() == entryId) ? cached.value() : null;
+        }
+
+        private GeoInfo decodeFilteredDirect(int entryId, String[] fieldFilter, int[] filterIndices) {
+            final int gi = groupIndex;
+            final long entryOff = groupEntryOffsets[gi] + (long) entryId * groupStrides[gi];
+            if (entryOff < 0 || entryOff + groupStrides[gi] > dataLen) {
+                return null; // 越界防护（损坏文件 fail-safe）
+            }
+
+            final int fc = groupFieldCounts[gi];
+            final int[] widths = groupFieldWidths[gi];
+            final int[] offsets = groupFieldOffsets[gi];
+            final boolean[] natives = groupFieldNative[gi];
+            final int[] natTypes = groupFieldNativeType[gi];
+            final String[][] groupPoolList = pools[gi];
+
             String[] values = new String[fieldFilter.length];
             for (int i = 0; i < fieldFilter.length; i++) {
-                Integer origIdx = normalizedFieldMap.get(GeoInfo.normalizeKey(fieldFilter[i]));
-                values[i] = (origIdx == null || origIdx >= fullValues.length) ? "" : fullValues[origIdx];
+                int origIdx = filterIndices != null ? filterIndices[i] : fieldIndexCore(this, fieldFilter[i]);
+                if (origIdx < 0 || origIdx >= fc) {
+                    values[i] = "";
+                } else {
+                    values[i] = readFieldValue(entryOff, origIdx, widths, offsets, natives, natTypes, groupPoolList);
+                }
             }
-            // fieldFilter 是调用方数组，须拷贝（同公共构造函数的防御语义）；values 是本地新数组，
-            // 无需再 clone。索引表留给 GeoInfo 首次 get() 时惰性构建。
             return new GeoInfo(fieldFilter.clone(), values, null, null, null);
         }
 
@@ -1107,7 +1181,7 @@ public final class QzdbReader implements AutoCloseable {
          * <p>
          * 安全前提：调用方必须保证没有其他线程正在这个快照上执行查询——释放一段仍在被
          * 并发读取的映射内存会导致 JVM 直接 native 崩溃（SIGSEGV），不是可恢复的 Java 异常。
-         * 仅在 {@link #pinCount} 归零且已标记 {@link #unmapPending} 时由 {@link #release()} 调用。
+         * 仅在所有分条引用计数归零且已标记 {@link #unmapPending} 时由 {@link #retire()} / {@link #releasePin()} 调用。
          */
         void unmapIfMapped() {
             MmapSource src = source;
@@ -1120,12 +1194,12 @@ public final class QzdbReader implements AutoCloseable {
     private final AtomicReference<Snapshot> activeSnapshot = new AtomicReference<>();
 
     /**
-     * 释放旧快照的所有者引用计数：若无在途查询则立刻 unmap，若有在途查询则由最后一个
+     * 标记旧快照退休：若无在途查询则立刻 unmap，若有在途查询则由最后一个
      * 退出查询的线程在 finally 中 releasePin() 归零后安全 unmap。
      */
     private void retireSnapshot(Snapshot old) {
         if (old != null) {
-            old.releasePin();
+            old.retire();
         }
     }
 
@@ -1520,11 +1594,15 @@ public final class QzdbReader implements AutoCloseable {
 
     /** rowId → GeoInfo（所有 find* 变体的唯一解码汇聚路径）。 */
     private static Optional<GeoInfo> resolveRow(Snapshot s, int rowId, String[] fieldFilter) {
+        return resolveRow(s, rowId, fieldFilter, null);
+    }
+
+    private static Optional<GeoInfo> resolveRow(Snapshot s, int rowId, String[] fieldFilter, int[] filterIndices) {
         int entryId = resolveEntryId(s, rowId);
         if (entryId <= 0) {
             return Optional.empty();
         }
-        return Optional.ofNullable(s.extractGeoInfo(entryId, fieldFilter));
+        return Optional.ofNullable(s.extractGeoInfo(entryId, fieldFilter, filterIndices));
     }
 
     // =========================================================================
@@ -1564,6 +1642,13 @@ public final class QzdbReader implements AutoCloseable {
         List<BatchResult> results = new ArrayList<>(ips.size());
         Snapshot snap = acquireSnapshot();
         try {
+            int[] filterIndices = null;
+            if (fieldFilter != null) {
+                filterIndices = new int[fieldFilter.length];
+                for (int i = 0; i < fieldFilter.length; i++) {
+                    filterIndices[i] = fieldIndexCore(snap, fieldFilter[i]);
+                }
+            }
             // 连续同 rowId 快路：相邻 IP 常落在同一 /24 → 同一 IPRow。GeoInfo
             // 为只读共享对象，直接复用上一条 Optional，跳过选维与解码缓存探查。
             int lastRowId = -1;
@@ -1575,7 +1660,7 @@ public final class QzdbReader implements AutoCloseable {
                     if (rowId > 0 && rowId == lastRowId) {
                         info = lastInfo;
                     } else {
-                        info = resolveRow(snap, rowId, fieldFilter);
+                        info = resolveRow(snap, rowId, fieldFilter, filterIndices);
                         lastRowId = rowId;
                         lastInfo = info;
                     }
@@ -1845,7 +1930,7 @@ public final class QzdbReader implements AutoCloseable {
     @Override
     public void close() {
         Snapshot last = activeSnapshot.getAndSet(null);
-        if (last != null) last.releasePin();
+        if (last != null) last.retire();
     }
 
     /**
@@ -2020,9 +2105,8 @@ public final class QzdbReader implements AutoCloseable {
         return parseIPv4Range(ip, 0, ip.length());
     }
 
-    /**
+    /*
      * {@link #parseIPv4Uint} 的区间版本：解析 {@code ip[from, to)}，不复制子串。
-     * <p>
      * 供 IPv6 末组的点分四元组复用 —— 那条路径是 IPv6 查询的一部分，若在此
      * {@code substring} 一次就会把刚做到 0 分配的解析重新拉回分配路径。
      * 失败时用 {@code ip.substring(from, to)} 组消息，与旧实现的消息逐字相同

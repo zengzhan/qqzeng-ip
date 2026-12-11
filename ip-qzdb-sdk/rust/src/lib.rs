@@ -1224,15 +1224,16 @@ pub struct InlineBuf {
 
 impl InlineBuf {
     fn new(buf: [u8; 32], len: u8) -> Self {
-        debug_assert!((len as usize) <= buf.len());
+        assert!((len as usize) <= buf.len(), "InlineBuf len out of bounds");
         InlineBuf { buf, len }
     }
 
     #[inline(always)]
     fn as_str(&self) -> &str {
+        let len = (self.len as usize).min(self.buf.len());
         // SAFETY: 仅由 fmt_native_float_buf / fmt_uint_buf 构造，只写入 ASCII；
-        // 字段与构造器均私有，外部无法构造非法值。
-        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+        // 字段与构造器均私有，且 len 已钳制在 buf.len() 以内。
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..len]) }
     }
 }
 
@@ -2125,6 +2126,23 @@ impl SnapshotInner {
                         return Err(err(
                             ErrorCode::Corrupted,
                             format!("invalid GROUP_SCHEMA stride for group {gi}: {stride}"),
+                        ));
+                    }
+                    if !(1..=MAX_GEO_FIELDS).contains(&fld_count) {
+                        return Err(err(
+                            ErrorCode::Corrupted,
+                            format!(
+                                "GROUP_SCHEMA group {gi} field count {fld_count} out of range [1, {MAX_GEO_FIELDS}]"
+                            ),
+                        ));
+                    }
+                    if sp
+                        .checked_add(fld_count * 12)
+                        .is_none_or(|end| end > d.len())
+                    {
+                        return Err(err(
+                            ErrorCode::OutOfBounds,
+                            format!("GROUP_SCHEMA group {gi} fields out of bounds"),
                         ));
                     }
                     group_strides[gi] = stride;
@@ -3583,7 +3601,10 @@ struct MetaInfo {
 
 fn parse_metadata(d: &[u8], off_meta: u64) -> MetaInfo {
     let mut m = MetaInfo::default();
-    if (d[8] & 4) == 0 || off_meta == 0 || off_meta + 4 > d.len() as u64 {
+    if d.get(8).is_none_or(|&f| (f & 4) == 0)
+        || off_meta == 0
+        || off_meta.checked_add(4).is_none_or(|end| end > d.len() as u64)
+    {
         return m;
     }
     let mut pos = off_meta as usize;
@@ -5117,8 +5138,10 @@ fn merge_geo(base: &GeoInfo, overlay: &GeoInfo, mode: ChainMode) -> GeoInfo {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_numeric_mask, fmt_native_float, is_json_number, merge_geo, norm_key_buf, parse_ip,
-        safe_read_uint_width, ChainMode, FieldVal, GeoInfo, GeoInfoRef, InlineBuf, MAX_GEO_FIELDS,
+        build_numeric_mask, entry_off_of, fmt_native_float, fmt_native_float_buf, fmt_uint_buf,
+        is_json_number, merge_geo, norm_key_buf, normalize_key, normalized_eq, parse_ip,
+        parse_metadata, read_arr, safe_read_uint_width, ChainMode, FieldVal, GeoInfo, GeoInfoRef,
+        InlineBuf, MAX_GEO_FIELDS,
     };
     use std::sync::Arc;
 
@@ -5335,5 +5358,90 @@ mod tests {
         assert_eq!(merged.city(), "上海");
         assert_eq!(merged.geo_id(), Some(42));
         assert!(merged.to_json().contains("\"longitude\":121.5"));
+    }
+
+    #[test]
+    fn t_rel_eq_fmt_native_float_buf_matches_reference() {
+        let cases = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.0,
+            -39.0,
+            116.4,
+            -3.5,
+            43.864010,
+            1e16,
+            9.2e18,
+            9223372036854774784.0,
+            9223372036854775808.0,
+            -9223372036854775808.0,
+            1e20,
+        ];
+        for f in cases {
+            let mut buf = [0u8; 32];
+            let len = fmt_native_float_buf(f, &mut buf).expect("fits in 32-byte InlineBuf");
+            let fast = std::str::from_utf8(&buf[..len]).expect("ASCII");
+            let reference = fmt_native_float(f);
+            assert_eq!(fast, reference, "mismatch for float {f:?}");
+        }
+    }
+
+    #[test]
+    fn t_rel_eq_norm_key_and_normalized_eq() {
+        let keys = [
+            "country_code",
+            "Country-Code",
+            "GEO_ID",
+            "as-domain",
+            "usage_type",
+            "城市_name-1",
+            &format!("A{}", "B_-".repeat(25)),
+        ];
+        for a in keys {
+            assert_eq!(norm_key_buf(a).as_ref(), normalize_key(a));
+            for b in keys {
+                assert_eq!(
+                    normalized_eq(a, b),
+                    normalize_key(a) == normalize_key(b),
+                    "normalized_eq mismatch for ({a:?}, {b:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t_rel_eq_fmt_uint_buf_matches_to_string() {
+        for v in [0u32, 1, 9, 10, 99, 123456, u32::MAX / 2, u32::MAX] {
+            let mut buf = [0u8; 32];
+            let len = fmt_uint_buf(v, &mut buf);
+            let fast = std::str::from_utf8(&buf[..len]).expect("ASCII");
+            assert_eq!(fast, v.to_string(), "mismatch for uint {v}");
+        }
+    }
+
+    #[test]
+    fn t_entry_off_and_read_arr_overflow_fail_closed() {
+        let off = entry_off_of(u64::MAX, u64::MAX, u32::MAX, 4096);
+        assert_eq!(off, usize::MAX);
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert!(read_arr::<4>(&data, off).is_none());
+        assert!(read_arr::<4>(&data, usize::MAX - 2).is_none());
+    }
+
+    #[test]
+    fn t_parse_metadata_short_and_overflow_offsets_fail_closed() {
+        let empty = parse_metadata(&[], 0);
+        assert!(empty.version_name.is_empty() && empty.field_names.is_empty());
+
+        let short = parse_metadata(&[0u8; 8], 1);
+        assert!(short.version_name.is_empty() && short.field_names.is_empty());
+
+        let mut header = [0u8; 192];
+        header[8] = 4;
+        let overflow = parse_metadata(&header, u64::MAX - 1);
+        assert!(overflow.version_name.is_empty() && overflow.field_names.is_empty());
     }
 }

@@ -3,7 +3,7 @@ name: SDK Publish & Quality Gate
 permissions:
   contents: read
 
-# GitHub 公开仓库 CI 门禁：
+# GitHub 公开仓库 CI 门禁（与开发仓 .github/workflows/ci.yml 对应，由 tools/sync_to_github.py 同步）：
 #   1. 发布门禁：全语言 SDK 真实编译 / 语法可达性 / Cargo 与 Composer 打包校验
 #   2. 质量门禁：全要素 Schema、跨语言逐字节对拍 (374 IP)、27 组黄金向量、C SDK ASan/UBSan 零泄漏
 #   3. PHP 版本矩阵：7.4 ~ 8.5 跨版本严格兼容性校验

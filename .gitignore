@@ -158,6 +158,7 @@ ip-qzdb-sdk/java/test_reports/
 ip-qzdb-sdk/c/ip_strict_test
 ip-qzdb-sdk/c/native_float_boundary_test
 ip-qzdb-sdk/c/tlv_meta_test
+ip-qzdb-sdk/c/test_fast_api
 
 # Local dev/build caches
 Library/

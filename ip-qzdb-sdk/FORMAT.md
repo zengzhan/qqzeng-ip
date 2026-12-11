@@ -1,5 +1,7 @@
 # QZDB 二进制文件格式规范 (Binary Format Specification)
 
+> **文档定位（SDK 摘要版）**：本文件面向公开 SDK 仓库随包阅读；二进制格式与契约的权威单一事实来源为 [`docs/QZDB_FORMAT.md`](../docs/QZDB_FORMAT.md)，请勿独立修改本文件，规范变更须先更新 `docs/QZDB_FORMAT.md` 后同步。
+>
 > **版本**: QZDB Format v1 (HeaderVersion = 1)  
 > **定位**: 纯离线、高性能 IP 地理位置数据库二进制文件规范  
 > **适用**: 8 语言 SDK (C / Go / Java / .NET / Node.js / PHP / Python / Rust) 及官方构建器
