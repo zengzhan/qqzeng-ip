@@ -418,13 +418,17 @@ Console.WriteLine($"Location: {location}");
 
 ## PHP API
 
-命名空间 `Qqzeng\Ip`，`declare(strict_types=1)`，PHP 7.2+。
+命名空间 `Qqzeng\Ip`，**PHP 5.4+ ~ 8.x**，单一文件，零扩展依赖。
+
+> 为兼容老版本 PHP，源码**不使用** `declare(strict_types)`、标量类型声明、
+> 返回类型、`...` 参数展开、三参数 `unpack`，也不依赖 `filter` / `ctype` 扩展。
+> 因此本文档中的签名省略了类型标注（实际运行行为不变）。
 
 ### 初始化
 
 #### `IpDbSearch::getInstance()`
 ```php
-public static function getInstance(): IpDbSearch
+public static function getInstance()
 ```
 
 **返回值**: 返回全局单例实例
@@ -438,19 +442,68 @@ $searcher = IpDbSearch::getInstance();
 
 #### `IpDbSearch::fromPath()` / `IpDbSearch::fromBytes()`
 ```php
-public static function fromPath(string $dbPath): IpDbSearch
-public static function fromBytes(string $bytes): IpDbSearch
+public static function fromPath($dbPath, $strict = false)
+public static function fromBytes($bytes, $strict = false)
 ```
 多实例构造；非法文件抛 `RuntimeException`。
 
+- `fromPath()` 对**同一路径**返回同一个实例（内部实例池），循环里反复调用不会重复读盘/解析。
+- `$strict = true` 时在加载期做全量节点校验（O(节点数)，全球库约 +180ms）。
+  默认关闭——查询路径本身有 16 跳上限与边界检查，仍是 fail-closed。
+  需要完整校验请用离线入口 `IpDbSearch::verify($path)`。
+
 > 历史类名 `IpDbSearchOptimized` 保留为**弃用别名**（继承转发，行为与
 > `IpDbSearch` 完全一致），仅用于向后兼容。
+
+#### `IpDbSearch::buildIndex()`
+```php
+public static function buildIndex($dbPath)
+```
+生成 `<db>.qidx` 附带索引（部署/打包时跑一次，也可用 `php build_qidx.php <db>`）。
+
+SDK 加载时若发现同名 `.qidx` 且头部记录的 db 长度 / 节点数匹配，就直接读取
+偏移表，跳过 21 万次 `strpos` 扫描——加载从 15ms 降到 **5.5ms**。
+文件缺失、截断、魔数错、与 db 不匹配时**自动忽略并回退**，不影响结果正确性。
+db 文件更新后需重新生成。
+
+#### `IpDbSearch::mmapAvailable()` / `disableMmap()` / `fromPathMmap()`
+```php
+public static function mmapAvailable()
+public static function disableMmap()
+public static function fromPathMmap($dbPath)
+```
+`mmapAvailable()` 返回当前环境是否会自动启用 mmap 零拷贝加速层
+（条件：PHP ≥ 7.4 + `ffi` 扩展 + `ffi.enable` 允许 + 存在 `.qidx`）。
+`disableMmap()` 强制走缓冲模式（排障用）。
+`fromPathMmap()` 强制 mmap，任何前置条件不满足都**抛 `RuntimeException`**（不静默回退），
+用于压测/运维确认"我确实跑在 mmap 上"。
+
+启用时加载 **3.3ms / 常驻 6MB**，且**完全不读那 33MB 文件**（只按需缺页读到的
+约 17 个节点）；代价是查询吞吐从 3.55M 降到 2.2M QPS。查询结果与缓冲模式逐字节一致。
+
+#### 加载策略：请求级加载，查询级复用
+
+PHP 变量是**请求级**的：一次请求一个全新执行环境，`static` / 单例在请求结束时全部销毁，
+`opcache` 只缓存字节码、不缓存变量。所以：
+
+- **一个请求只加载一次**（`fromPath()` 同路径返回同一实例，实测 70ns）；
+- **每个请求都要加载一次**——这是 PHP 的模型，不是 SDK 的实现问题。
+
+| 模式 | 每请求加载 | 常驻 | 查询吞吐 | 条件 |
+|:---|---:|---:|---:|:---|
+| 缓冲 + `.qidx` | 5.8 ms | 37.2 MB | 3.12 M QPS | 默认，PHP 5.4+ 通吃 |
+| 缓冲（无 `.qidx`） | 15.9 ms | 37 MB | 3.08 M QPS | 没放附带索引 |
+| mmap + `.qidx` | 3.1 ms | 6.0 MB | 2.07 M QPS | PHP ≥7.4 且 FFI 开启 |
+
+要跨请求复用只有三条路：mmap 零拷贝（已内置）、常驻运行时（Swoole /
+FrankenPHP / RoadRunner）、外置服务（Redis / MySQL）。
+**升级框架不会改善这一项。**
 
 ### 查询
 
 #### `find()`
 ```php
-public function find(string $ip): string
+public function find($ip)
 ```
 
 **参数**:
@@ -466,9 +519,22 @@ echo "Location: " . $location . "\n";
 
 #### `findUint()`
 ```php
-public function findUint(int $ipInt): string
+public function findUint($ipInt)
 ```
 整数查询，省去字符串解析。
+
+> 32 位 PHP 上 `>= 128.0.0.0` 的 uint32 会以负数表示，`findUint()` 内部按掩码
+> 取高低 16 位，负数入参同样正确。注意不要用 `fastParseIp($ip) < 0` 判非法 IP。
+
+#### `findField()`
+```php
+public function findField($ip, $index)
+```
+直接取单个字段，不 `explode` 整串（省一次数组分配）。
+
+`$index` 为 0-based，`0=continent 1=country 2=province 3=city 4=district
+5=isp 6=areaCode 7=countryEn 8=isoCode 9=longitude 10=latitude`。
+越界、负下标、空字段一律返回 `''`，与 `explode('|', $db->find($ip))[$index]` 逐槽位一致。
 
 ## Python API
 
